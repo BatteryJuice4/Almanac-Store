@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "cli"]
+members = ["core", "cli", "server"]
 resolver = "2"
 
 [workspace.package]
@@ -12,3 +12,9 @@ debug = 0 # small build folders: the project drive is small
 
 [profile.release]
 debug = 0
+
+# password hashing is slow unoptimised (the tests sign up several accounts)
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

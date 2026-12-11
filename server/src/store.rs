@@ -1,0 +1,340 @@
+//! The store's state: its database, key and signed source, and publishing.
+//!
+//! A data folder holds `store.db` (SQLite: accounts, sessions, API tokens, apps and
+//! their versions), `store.key` (the source's secret key) and `packages/` (every
+//! published `.pda`, named `<id>.<version>.pda`). The source (index.json, index.sig,
+//! key.pub, apps/, icons/) is rebuilt in memory after each change and served from there;
+//! packages are served from `packages/`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use store_core::{build_source, package, split_notes, version_cmp, Key, Listing};
+
+/// The longest summary (a catalog line) and description (the device reads an app's page
+/// into 16 KB).
+pub const SUMMARY_MAX: usize = 100;
+pub const DESCRIPTION_MAX: usize = 8000;
+
+pub struct Store {
+    pub dir: PathBuf,
+    pub db: Mutex<Connection>,
+    pub key: Key,
+    /// The site's public address, ending in '/' (devices add the store by it).
+    pub url: String,
+    source: RwLock<Arc<BTreeMap<String, Vec<u8>>>>,
+    /// Failed sign-ins by email: (count, first failure's time).
+    pub fails: Mutex<HashMap<String, (u32, u64)>>,
+}
+
+pub type Shared = Arc<Store>;
+
+/// One version of an app, as the website lists it.
+#[derive(Clone, Debug)]
+pub struct Version {
+    pub version: String,
+    pub size: i64,
+    pub summary: String,
+    pub description: String,
+    pub published: String,
+}
+
+/// An app with its newest version and package, for the website.
+pub struct AppInfo {
+    pub id: String,
+    pub owner: String,
+    pub latest: Version,
+    pub package: package::Package,
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS accounts (
+    id INTEGER PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    pass TEXT NOT NULL,
+    created TEXT NOT NULL,
+    disabled INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS sessions (
+    hash BLOB PRIMARY KEY,
+    account INTEGER NOT NULL REFERENCES accounts(id),
+    csrf TEXT NOT NULL,
+    expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS tokens (
+    id INTEGER PRIMARY KEY,
+    account INTEGER NOT NULL REFERENCES accounts(id),
+    name TEXT NOT NULL,
+    hash BLOB NOT NULL UNIQUE,
+    created TEXT NOT NULL,
+    used TEXT);
+CREATE TABLE IF NOT EXISTS apps (
+    id TEXT PRIMARY KEY,
+    owner INTEGER NOT NULL REFERENCES accounts(id),
+    created TEXT NOT NULL,
+    removed INTEGER NOT NULL DEFAULT 0); -- 1 by its owner, 2 by the store
+CREATE TABLE IF NOT EXISTS versions (
+    app TEXT NOT NULL REFERENCES apps(id),
+    version TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    description TEXT NOT NULL,
+    published TEXT NOT NULL,
+    PRIMARY KEY (app, version));
+";
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// A version is put in a file name and a URL: a digit first, then digits, letters, '.',
+/// '-' or '+', at most 16.
+pub fn valid_version(v: &str) -> bool {
+    v.len() <= 16
+        && v.starts_with(|c: char| c.is_ascii_digit())
+        && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '+')
+        && !v.contains("..")
+}
+
+impl Store {
+    /// Makes a new store in `dir`: the database and a new key. Refuses if one is there.
+    pub fn init(dir: &Path, name: &str) -> Result<Key, String> {
+        if dir.join("store.key").exists() || dir.join("store.db").exists() {
+            return Err(format!("{}: a store is already there", dir.display()));
+        }
+        fs::create_dir_all(dir.join("packages")).map_err(|e| e.to_string())?;
+        let mut seed = [0u8; 32];
+        getrandom::getrandom(&mut seed).map_err(|e| e.to_string())?;
+        let key = Key::from_seed(seed);
+        write_secret(&dir.join("store.key"), &key.file_text())?;
+        let db = Connection::open(dir.join("store.db")).map_err(|e| e.to_string())?;
+        db.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+        db.execute("INSERT INTO settings VALUES ('name', ?1)", [name]).map_err(|e| e.to_string())?;
+        Ok(key)
+    }
+
+    /// Opens the store in `dir` (made by `init`, or by `with_key` for tests).
+    pub fn open(dir: &Path, url: &str) -> Result<Shared, String> {
+        let kp = dir.join("store.key");
+        let text = fs::read_to_string(&kp).map_err(|e| format!("{}: {e}", kp.display()))?;
+        let key = Key::from_file_text(&text).ok_or_else(|| format!("{}: not a key file", kp.display()))?;
+        Self::with_key(dir, url, key)
+    }
+
+    pub fn with_key(dir: &Path, url: &str, key: Key) -> Result<Shared, String> {
+        fs::create_dir_all(dir.join("packages")).map_err(|e| e.to_string())?;
+        let db = Connection::open(dir.join("store.db")).map_err(|e| e.to_string())?;
+        db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;").map_err(|e| e.to_string())?;
+        db.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+        db.execute("INSERT OR IGNORE INTO settings VALUES ('name', 'Almanac Store')", []).map_err(|e| e.to_string())?;
+        let mut url = url.to_string();
+        if !url.ends_with('/') {
+            url.push('/');
+        }
+        let st = Arc::new(Store {
+            dir: dir.to_path_buf(),
+            db: Mutex::new(db),
+            key,
+            url,
+            source: RwLock::new(Arc::new(BTreeMap::new())),
+            fails: Mutex::new(HashMap::new()),
+        });
+        st.rebuild()?;
+        Ok(st)
+    }
+
+    pub fn name(&self) -> String {
+        let db = self.db.lock().unwrap();
+        db.query_row("SELECT value FROM settings WHERE key = 'name'", [], |r| r.get(0)).unwrap_or_else(|_| "Almanac Store".into())
+    }
+
+    /// A file of the signed source (index.json, index.sig, key.pub, apps/..., icons/...).
+    pub fn source_file(&self, path: &str) -> Option<Vec<u8>> {
+        self.source.read().unwrap().get(path).cloned()
+    }
+
+    pub fn package_path(&self, id: &str, version: &str) -> PathBuf {
+        self.dir.join("packages").join(format!("{id}.{version}.pda"))
+    }
+
+    /// Every version of an app, newest first.
+    pub fn versions(&self, id: &str) -> Vec<Version> {
+        let db = self.db.lock().unwrap();
+        let mut q = db
+            .prepare("SELECT version, size, summary, description, published FROM versions WHERE app = ?1")
+            .unwrap();
+        let mut v: Vec<Version> = q
+            .query_map([id], |r| {
+                Ok(Version { version: r.get(0)?, size: r.get(1)?, summary: r.get(2)?, description: r.get(3)?, published: r.get(4)? })
+            })
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        v.sort_by(|a, b| version_cmp(&b.version, &a.version));
+        v
+    }
+
+    /// The apps that are listed (not removed), with their owner's name, sorted by id.
+    pub fn listed(&self) -> Vec<(String, String)> {
+        let db = self.db.lock().unwrap();
+        let mut q = db
+            .prepare("SELECT apps.id, accounts.name FROM apps JOIN accounts ON accounts.id = apps.owner WHERE apps.removed = 0 AND accounts.disabled = 0 ORDER BY apps.id")
+            .unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().filter_map(Result::ok).collect()
+    }
+
+    /// A listed app with its newest version's package read.
+    pub fn app(&self, id: &str) -> Option<AppInfo> {
+        let owner = self.listed().into_iter().find(|(a, _)| a == id)?.1;
+        let latest = self.versions(id).into_iter().next()?;
+        let data = fs::read(self.package_path(id, &latest.version)).ok()?;
+        let package = package::read(&data).ok()?;
+        Some(AppInfo { id: id.to_string(), owner, latest, package })
+    }
+
+    /// Every listed app (for the website's lists).
+    pub fn apps(&self) -> Vec<AppInfo> {
+        self.listed().into_iter().filter_map(|(id, _)| self.app(&id)).collect()
+    }
+
+    /// Rebuilds and signs the source from the listed apps' newest versions.
+    pub fn rebuild(&self) -> Result<(), String> {
+        let mut listings = Vec::new();
+        let mut updated = String::new();
+        for (id, _) in self.listed() {
+            let Some(v) = self.versions(&id).into_iter().next() else { continue };
+            let file = fs::read(self.package_path(&id, &v.version)).map_err(|e| format!("{id} {}: {e}", v.version))?;
+            let package = package::read(&file).map_err(|e| format!("{id} {}: {e}", v.version))?;
+            if v.published > updated {
+                updated = v.published.clone();
+            }
+            listings.push(Listing { id, file, package, summary: v.summary, description: v.description, updated: v.published });
+        }
+        if updated.is_empty() {
+            updated = store_core::today();
+        }
+        let mut files = build_source(&self.name(), &updated, &listings, &self.key, None);
+        files.retain(|k, _| !k.starts_with("pkg/")); // served from packages/
+        *self.source.write().unwrap() = Arc::new(files);
+        Ok(())
+    }
+
+    /// Publishes a package for an account: the id from `id` or the file's name
+    /// (`tally.pda`, `tally.1.2.pda`), the summary and description from `notes` (its
+    /// first paragraph, then the rest; the last version's when left out). Returns the
+    /// id and version.
+    pub fn publish(&self, account: i64, id: Option<&str>, file_name: &str, data: &[u8], notes: Option<&str>) -> Result<(String, String), String> {
+        let id = match id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(i) if package::valid_id(i) => i.to_string(),
+            Some(i) => return Err(format!("\"{i}\" is not an app id (1-24 of a-z, 0-9, - and _)")),
+            None => package::id_of_file(file_name)
+                .ok_or("name the file after the app's id (tally.pda or tally.1.2.pda), or give the id")?,
+        };
+        let pkg = package::read(data).map_err(|e| format!("the package was refused: {e}"))?;
+        let version = pkg.version();
+        if pkg.manifest["version"].as_str().is_none() || !valid_version(&version) {
+            return Err("manifest.json needs a \"version\" such as \"1.2\" (a digit first; digits, letters, '.', '-', '+')".into());
+        }
+        let (mut summary, mut description) = match notes.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => split_notes(n),
+            None => (String::new(), String::new()),
+        };
+        let previous = self.versions(&id);
+        if summary.is_empty() {
+            if let Some(p) = previous.first() {
+                summary = p.summary.clone();
+                description = p.description.clone();
+            } else {
+                return Err("the first version needs notes: a summary (the first paragraph), then a description".into());
+            }
+        }
+        if summary.chars().count() > SUMMARY_MAX {
+            return Err(format!("the summary is over {SUMMARY_MAX} characters"));
+        }
+        if description.len() > DESCRIPTION_MAX {
+            return Err(format!("the description is over {DESCRIPTION_MAX} bytes"));
+        }
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        let row: Option<(i64, i64)> = tx
+            .query_row("SELECT owner, removed FROM apps WHERE id = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match row {
+            Some((owner, _)) if owner != account => return Err(format!("the id \"{id}\" belongs to another author")),
+            Some((_, 2)) => return Err(format!("\"{id}\" was taken down by the store")),
+            Some(_) => {}
+            None => {
+                tx.execute("INSERT INTO apps (id, owner, created) VALUES (?1, ?2, ?3)", params![id, account, store_core::today()])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        if let Some(p) = previous.first() {
+            if version_cmp(&version, &p.version).is_le() {
+                return Err(format!("version {version} is not newer than {}, the last one published", p.version));
+            }
+        }
+        let sha = store_core::hex(&store_core::sha256(data));
+        tx.execute(
+            "INSERT INTO versions VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, version, data.len() as i64, sha, summary, description, store_core::today()],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute("UPDATE apps SET removed = 0 WHERE id = ?1", [&id]).map_err(|e| e.to_string())?;
+        let path = self.package_path(&id, &version);
+        fs::write(&path, data).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Err(e) = tx.commit() {
+            let _ = fs::remove_file(&path);
+            return Err(e.to_string());
+        }
+        drop(db);
+        self.rebuild()?;
+        Ok((id, version))
+    }
+
+    /// Takes an app out of the source: `by_store` for the store's own take-downs (its
+    /// owner can't publish it again), else its owner's choice (it can come back).
+    pub fn remove(&self, id: &str, account: Option<i64>, by_store: bool) -> Result<(), String> {
+        let db = self.db.lock().unwrap();
+        let n = match account {
+            Some(a) => db.execute("UPDATE apps SET removed = 1 WHERE id = ?1 AND owner = ?2 AND removed = 0", params![id, a]),
+            None => db.execute("UPDATE apps SET removed = ?2 WHERE id = ?1", params![id, if by_store { 2 } else { 1 }]),
+        }
+        .map_err(|e| e.to_string())?;
+        drop(db);
+        if n == 0 {
+            return Err(format!("no app \"{id}\" to remove"));
+        }
+        self.rebuild()
+    }
+
+    /// Turns an account off: it can't sign in, and its apps leave the source.
+    pub fn disable(&self, email: &str) -> Result<(), String> {
+        let db = self.db.lock().unwrap();
+        let n = db.execute("UPDATE accounts SET disabled = 1 WHERE email = ?1", [email]).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err(format!("no account {email}"));
+        }
+        db.execute("DELETE FROM sessions WHERE account IN (SELECT id FROM accounts WHERE email = ?1)", [email]).map_err(|e| e.to_string())?;
+        db.execute("DELETE FROM tokens WHERE account IN (SELECT id FROM accounts WHERE email = ?1)", [email]).map_err(|e| e.to_string())?;
+        drop(db);
+        self.rebuild()
+    }
+}
+
+#[cfg(unix)]
+fn write_secret(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    f.write_all(text.as_bytes()).map_err(|e| e.to_string())
+}
+
+#[cfg(not(unix))]
+fn write_secret(path: &Path, text: &str) -> Result<(), String> {
+    fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}

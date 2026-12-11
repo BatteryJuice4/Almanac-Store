@@ -1,7 +1,7 @@
 # Almanac Store
 
-The app store for Almanac, the DIY handheld PDA: the tools that make **app sources** and,
-next, the store's **server and website**. The plan and its formats are in the OS
+The app store for Almanac, the DIY handheld PDA: the tools that make **app sources**, and
+the store's **server and website**. The plan and its formats are in the OS
 repository's `docs/store.md` (here as the submodule `os/`).
 
 A **source** is static files any web host can serve (or a GitHub repository's
@@ -27,12 +27,55 @@ Packages the device would refuse are left out, with the reason.
 **Keep the `.key` file secret** (it is written readable by you only, and `.gitignore`
 leaves `*.key` out). Whoever has it can publish apps that devices trust from your source.
 
+## Running the store's server
+
+```sh
+cargo build --release
+target/release/almanac-server init data/ --name "Almanac Store"   # data/store.db, data/store.key
+target/release/almanac-server serve data/ --listen 127.0.0.1:8080 --url https://store.example/
+```
+
+`--url` is the address people type on their Almanacs (Store ▸ Sources ▸ Add...) and the
+one the pages show; without it the server's own address is used. Put it behind a web
+server that adds HTTPS (Caddy, nginx) when it is online. It serves:
+
+- **The website:** the apps, search and categories, each app's page (its description as
+  Markdown, made safe), its authors; accounts (email, author name, password); Publish
+  (upload a `.pda` with its notes); API tokens.
+- **The source** a device reads, at the site's root: `index.json`, `index.sig`, `key.pub`,
+  `apps/<id>.json`, `icons/<id>.pbm`, `pkg/<id>.<version>.pda`. It is rebuilt and signed
+  after every change, from each app's newest version.
+- **The API** (for Almanac Studio's Publish): `POST /api/publish` with
+  `Authorization: Bearer <token>` and a multipart body (`package`: the file; `notes`:
+  optional, the first paragraph the summary and the rest the description; `id`:
+  optional, else from the file's name); `GET /api/whoami`.
+
+```sh
+curl -H "Authorization: Bearer alm_..." -F package=@tally.pda -F notes=@tally.md \
+     https://store.example/api/publish
+```
+
+Publishing rules: the package passes the device's checks (`store-core`), its manifest has
+a `"version"` higher than the last one published, the first account to publish an id owns
+it, a summary is at most 100 characters and a description 8,000 bytes. An app is live as
+soon as it is published (no review step).
+
+Looking after it: `almanac-server remove data/ ID` takes an app down for good,
+`almanac-server disable data/ EMAIL` turns an account off and takes its apps out. Back up
+`data/` (above all `store.key`: devices trust the store by it, and a new key means every
+device has to add the store again).
+
+`data/` holds `store.db` (SQLite: accounts, sessions and tokens by their SHA-256 only,
+passwords as Argon2id hashes, apps and versions) and `packages/` (every version
+published).
+
 ## Layout
 
 | Folder | What |
 |---|---|
 | `core/` | `store-core`: packages and the device's rules, the index, keys and signatures |
 | `cli/` | `almanac-store`: keygen, build, verify |
+| `server/` | `almanac-server`: the server and website (axum, SQLite); `tests/flow.rs` runs it all through its router |
 | `os/` | the Almanac OS (submodule): `docs/store.md`, and the device's own checks |
 
 ## Licence

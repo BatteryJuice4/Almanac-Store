@@ -47,6 +47,47 @@ pub fn split_notes(text: &str) -> (String, String) {
     }
 }
 
+/// Today's date (UTC) from the system clock, as YYYY-MM-DD.
+pub fn today() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let days = (secs / 86400) as i64;
+    // days since 1970-01-01 to a civil date (Howard Hinnant's algorithm)
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Compares two versions as the device does.
+pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    // the device's rule (os/store_idx.c): runs of digits as numbers
+    let parts = |s: &str| -> Vec<(u64, String)> {
+        let mut out = Vec::new();
+        let mut it = s.chars().peekable();
+        while it.peek().is_some() {
+            let mut n = String::new();
+            while let Some(c) = it.peek().filter(|c| c.is_ascii_digit()) {
+                n.push(*c);
+                it.next();
+            }
+            let mut t = String::new();
+            while let Some(c) = it.peek().filter(|c| !c.is_ascii_digit()) {
+                t.push(*c);
+                it.next();
+            }
+            out.push((n.parse().unwrap_or(0), t));
+        }
+        out
+    };
+    parts(a).cmp(&parts(b))
+}
+
 /// A source's key (the signing half stays with the source's owner).
 pub struct Key(SigningKey);
 
@@ -169,6 +210,11 @@ mod tests {
         assert!(verify(&k.public(), b"index", &s));
         assert!(!verify(&k.public(), b"indeX", &s));
         assert_eq!(fingerprint(&k.public()).len(), 39);
+        use std::cmp::Ordering::*;
+        assert_eq!(version_cmp("1.10", "1.9"), Greater);
+        assert_eq!(version_cmp("1.0", "1.0"), Equal);
+        assert_eq!(version_cmp("1.0", "1.0.1"), Less);
+        assert_eq!(today().len(), 10);
         assert_eq!(split_notes("Short one.\nStill.\n\nLong text."), ("Short one. Still.".into(), "Long text.".into()));
     }
 }

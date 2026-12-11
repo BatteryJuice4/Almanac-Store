@@ -1,0 +1,40 @@
+/* The Almanac store's website: black on white, like the device's mono look. */
+:root { --ink: #111; --paper: #fff; --faint: #666; --line: #ccc; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--paper); }
+header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem;
+  padding: .6rem 1rem; border-bottom: 2px solid var(--ink); }
+header .brand { font-weight: 700; font-size: 1.2rem; color: var(--ink); text-decoration: none; }
+nav a, nav form { margin-left: .8rem; }
+main { max-width: 46rem; margin: 0 auto; padding: 1rem; }
+footer { max-width: 46rem; margin: 2rem auto 0; padding: 1rem; border-top: 1px solid var(--line); color: var(--faint); font-size: .9rem; }
+a { color: var(--ink); }
+h1 { margin: .2rem 0; font-size: 1.6rem; }
+h2 { margin-top: 2rem; font-size: 1.15rem; border-bottom: 1px solid var(--ink); }
+code { font-family: ui-monospace, "DejaVu Sans Mono", monospace; font-size: .92em; background: #f2f2f2; padding: 0 .2em; }
+code.token { display: inline-block; margin-top: .3rem; padding: .3rem; word-break: break-all; }
+button, .button { font: inherit; padding: .3rem .9rem; border: 2px solid var(--ink); border-radius: .6rem;
+  background: var(--paper); color: var(--ink); cursor: pointer; text-decoration: none; display: inline-block; }
+button:hover, .button:hover { background: var(--ink); color: var(--paper); }
+input, textarea { font: inherit; padding: .3rem .4rem; border: 1px solid var(--ink); border-radius: .2rem; max-width: 100%; }
+form.inline { display: inline; }
+form.stack label { display: block; margin: .8rem 0; }
+form.stack input:not([type=file]), form.stack textarea { display: block; width: 100%; margin-top: .2rem; }
+form.search { display: flex; gap: .5rem; margin: .5rem 0 1rem; }
+form.search input { flex: 1; }
+.cats a { margin-right: .6rem; }
+.cats a.on { font-weight: 700; text-decoration: none; border-bottom: 2px solid var(--ink); }
+ul.apps { list-style: none; padding: 0; margin: 0; }
+li.app a { display: flex; gap: .8rem; align-items: flex-start; padding: .6rem 0; border-bottom: 1px solid var(--line); text-decoration: none; }
+li.app small { color: var(--faint); }
+img.icon { width: 64px; height: 64px; image-rendering: pixelated; object-fit: contain; flex: none; }
+img.icon.big { width: 96px; height: 96px; }
+.head { display: flex; gap: 1rem; align-items: center; }
+.summary { margin: .2rem 0; font-size: 1.05rem; }
+.by { margin: 0; color: var(--faint); }
+.desc { margin: 1rem 0; }
+table.facts { border-collapse: collapse; margin: 1rem 0; }
+table.facts th { text-align: left; padding: .2rem 1rem .2rem 0; vertical-align: top; white-space: nowrap; }
+table.facts td { padding: .2rem 0; }
+.error { border: 2px solid var(--ink); padding: .5rem .8rem; font-weight: 700; }
+.note { border: 1px dashed var(--ink); padding: .5rem .8rem; }

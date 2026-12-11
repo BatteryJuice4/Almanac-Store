@@ -1,0 +1,26 @@
+[package]
+name = "store-server"
+description = "The Almanac app store's server and website: accounts, publishing, the signed source"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "almanac-server"
+path = "src/main.rs"
+
+[dependencies]
+store-core = { path = "../core" }
+argon2 = "0.5"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "form", "multipart", "json"] }
+getrandom = "0.2"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs"] }
+miniz_oxide = "0.8"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
