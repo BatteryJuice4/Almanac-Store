@@ -245,10 +245,24 @@ async fn publishing() {
 
     // versions must go up; notes left out are kept
     assert!(t.upload("/api/publish", auth, &[], Some(("tally.pda", &v1))).await.text().contains("not newer"));
-    let r = t.upload("/api/publish", auth, &[], Some(("tally.1.10.pda", &app("Tally", "1.10")))).await;
+    let r = t.upload("/api/publish", auth, &[("changes", "Counts **faster**.")], Some(("tally.1.10.pda", &app("Tally", "1.10")))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let idx = t.index().await;
     assert_eq!((idx["apps"][0]["version"].as_str(), idx["apps"][0]["summary"].as_str()), (Some("1.10"), Some("Counts things.")));
+
+    // the app's page lists both versions, with what's new, each package as listed
+    let page_bytes = t.get("/apps/tally.json", "").await.body;
+    assert_eq!(idx["apps"][0]["page_sha256"].as_str().unwrap(), hex(&sha256(&page_bytes)));
+    let page: serde_json::Value = serde_json::from_slice(&page_bytes).unwrap();
+    assert_eq!(page["changes"], "Counts **faster**.");
+    let vs = page["versions"].as_array().unwrap();
+    assert_eq!((vs.len(), vs[0]["version"].as_str(), vs[1]["version"].as_str()), (2, Some("1.10"), Some("1.0")));
+    assert_eq!(vs[1]["sha256"].as_str().unwrap(), hex(&sha256(&pkg)));
+    assert_eq!(vs[1]["api"], 1);
+    assert_eq!(vs[0]["changes"], "Counts **faster**.");
+    let web = t.get("/app/tally", "").await.text();
+    assert!(web.contains("What's new in 1.10") && web.contains("<strong>faster</strong>") && web.contains("/pkg/tally.1.0.pda"));
+    assert!(t.upload("/api/publish", auth, &[("changes", &"x".repeat(2001))], Some(("tally.pda", &app("Tally", "1.11")))).await.text().contains("what's new"));
     assert!(t.upload("/api/publish", auth, &[], Some(("tally.pda", &app("Tally", "1.9")))).await.text().contains("not newer"));
 
     // refused packages: not a zip, no version, a bad id

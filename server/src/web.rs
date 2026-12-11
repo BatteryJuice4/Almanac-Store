@@ -18,6 +18,7 @@ use store_core::{fingerprint, package};
 
 use crate::auth::{User, PASSWORD_MIN};
 use crate::store::{valid_version, Shared, SUMMARY_MAX};
+use store_core::CHANGES_MAX;
 
 const COOKIE: &str = "almanac_session";
 /// A package is at most 4 MB unpacked; uploads get a little room over that.
@@ -291,15 +292,38 @@ async fn app_page(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>
     let versions: String = st
         .versions(&a.id)
         .iter()
-        .map(|v| format!("<li>{} &middot; {} &middot; {}</li>", esc(&v.version), esc(&v.published), size_text(v.size)))
+        .map(|v| {
+            let file = format!("{}.{}.pda", a.id, v.version);
+            let line = format!(
+                "{} &middot; {} &middot; {} &middot; <a href=\"/pkg/{f}\">download</a>",
+                esc(&v.version),
+                esc(&v.published),
+                size_text(v.size),
+                f = esc(&file)
+            );
+            if v.changes.is_empty() {
+                format!("<li>{line}</li>")
+            } else {
+                format!("<li><details><summary>{line}</summary><div class=\"changes\">{}</div></details></li>", markdown(&v.changes))
+            }
+        })
         .collect();
+    let whats_new = if a.latest.changes.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<details class=\"new\"><summary>What's new in {}</summary><div class=\"changes\">{}</div></details>",
+            esc(&a.latest.version),
+            markdown(&a.latest.changes)
+        )
+    };
     let mut body = format!(
         "<div class=\"head\"><img class=\"icon big\" src=\"/icon/{id}.png\" alt=\"\"><div><h1>{name}</h1><p class=\"summary\">{summary}</p><p class=\"by\">{by}</p></div></div>\
 <p><a class=\"button\" href=\"/pkg/{file}\">Download {file}</a></p>\
-<div class=\"desc\">{desc}</div><table class=\"facts\">{facts}</table>\
+{whats_new}<div class=\"desc\">{desc}</div><table class=\"facts\">{facts}</table>\
 <h2>Installing it</h2><p>On your Almanac, open <b>Store</b> (with this store added: see below) and tap <b>{name}</b>. \
 Or copy the downloaded file into the <code>PDA/apps/</code> folder on its card: it is installed the next time the Almanac starts.</p>\
-<h2>Versions</h2><ul class=\"versions\">{versions}</ul>",
+<h2>Versions</h2><p>An Almanac's Store can install any of these: choose it under Version on the app's page.</p><ul class=\"versions\">{versions}</ul>",
         id = esc(&a.id),
         name = esc(name),
         summary = esc(&a.latest.summary),
@@ -526,6 +550,7 @@ struct Upload {
     file_name: String,
     data: Vec<u8>,
     notes: String,
+    changes: String,
     id: String,
     csrf: String,
 }
@@ -540,6 +565,7 @@ async fn read_upload(mut mp: Multipart) -> Result<Upload, String> {
                 u.data = f.bytes().await.map_err(|e| format!("the upload failed: {e}"))?.to_vec();
             }
             "notes" => u.notes = f.text().await.map_err(|e| e.to_string())?,
+            "changes" => u.changes = f.text().await.map_err(|e| e.to_string())?,
             "id" => u.id = f.text().await.map_err(|e| e.to_string())?,
             "csrf" => u.csrf = f.text().await.map_err(|e| e.to_string())?,
             _ => {}
@@ -551,7 +577,7 @@ async fn read_upload(mut mp: Multipart) -> Result<Upload, String> {
     Ok(u)
 }
 
-fn publish_body(u: &User, error: &str, notes: &str, id: &str) -> String {
+fn publish_body(u: &User, error: &str, notes: &str, changes: &str, id: &str) -> String {
     format!(
         "<h1>Publish an app</h1>{err}<p>Choose the app's <code>.pda</code> file (Almanac Studio's Make Package File, <code>cargo pda pack</code> or \
 <code>tools/mkpda.py</code> make one). It is checked as an Almanac checks it, and if it passes it is in the store straight away. \
@@ -561,24 +587,27 @@ The first account to publish an id owns it; each new version must have a higher 
 <label>App id (left empty, it comes from the file's name: <code>tally.pda</code> is <code>tally</code>) <input name=\"id\" maxlength=\"24\" value=\"{id}\"></label>\
 <label>Notes: the first paragraph is the summary (up to {SUMMARY_MAX} characters), the rest the description, in Markdown. \
 Leave them empty to keep the last version's.<textarea name=\"notes\" rows=\"12\">{notes}</textarea></label>\
+<label>What's new in this version (Markdown, up to {CHANGES_MAX} bytes; may be empty). The Store shows it with the update.\
+<textarea name=\"changes\" rows=\"6\" maxlength=\"{CHANGES_MAX}\">{changes}</textarea></label>\
 <button>Publish</button></form>",
         err = error_box(error),
         csrf = esc(&u.csrf),
         id = esc(id),
         notes = esc(notes),
+        changes = esc(changes),
     )
 }
 
 async fn publish_page(State(st): State<Shared>, h: HeaderMap) -> Response {
     let Some(u) = current(&st, &h) else { return redirect("/login") };
-    page(&st, Some(&u), "Publish", &publish_body(&u, "", "", ""))
+    page(&st, Some(&u), "Publish", &publish_body(&u, "", "", "", ""))
 }
 
 async fn do_publish(st: &Shared, account: i64, up: Upload) -> Result<(String, String), String> {
     let st = st.clone();
     tokio::task::spawn_blocking(move || {
         let notes = Some(up.notes.as_str());
-        st.publish(account, Some(up.id.as_str()), &up.file_name, &up.data, notes)
+        st.publish(account, Some(up.id.as_str()), &up.file_name, &up.data, notes, Some(up.changes.as_str()))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -588,16 +617,16 @@ async fn publish_form(State(st): State<Shared>, h: HeaderMap, mp: Multipart) -> 
     let Some(u) = current(&st, &h) else { return redirect("/login") };
     let up = match read_upload(mp).await {
         Ok(up) => up,
-        Err(e) => return page(&st, Some(&u), "Publish", &publish_body(&u, &e, "", "")),
+        Err(e) => return page(&st, Some(&u), "Publish", &publish_body(&u, &e, "", "", "")),
     };
     if up.csrf != u.csrf {
         return redirect("/login");
     }
-    let (notes, id) = (up.notes.clone(), up.id.clone());
+    let (notes, changes, id) = (up.notes.clone(), up.changes.clone(), up.id.clone());
     match do_publish(&st, u.id, up).await {
         Ok((id, _)) => redirect(&format!("/app/{id}")),
         Err(e) => {
-            let mut r = page(&st, Some(&u), "Publish", &publish_body(&u, &e, &notes, &id));
+            let mut r = page(&st, Some(&u), "Publish", &publish_body(&u, &e, &notes, &changes, &id));
             *r.status_mut() = StatusCode::BAD_REQUEST;
             r
         }

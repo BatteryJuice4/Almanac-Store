@@ -20,8 +20,11 @@ target/release/almanac-store verify site/ --pub my-store.key.pub
 ```
 
 `apps/` holds `.pda` files (from `cargo pda pack`, Almanac Studio's Make Package File, or
-the OS's `tools/mkpda.py`); the newest version of each app is used. A file `<id>.md`
-beside a package gives its summary (the first paragraph) and description (the rest).
+the OS's `tools/mkpda.py`). Each app's newest version is listed; up to 19 earlier ones
+(named `<id>.<version>.pda`) are offered on its page, so a device can install any of them.
+A file `<id>.md` beside the packages gives the app's summary (the first paragraph) and
+description (the rest); `<id>.changes.md` what's new in the newest version, and
+`<id>.<version>.changes.md` in any version (Markdown, up to 2,000 bytes).
 Packages the device would refuse are left out, with the reason.
 
 **Keep the `.key` file secret** (it is written readable by you only, and `.gitignore`
@@ -68,17 +71,20 @@ server that adds HTTPS (Caddy, nginx) when it is online. It serves:
 
 - **The website:** the apps, search and categories, each app's page (its description as
   Markdown, made safe), its authors; accounts (email, author name, password); Publish
-  (upload a `.pda` with its notes); API tokens.
+  (upload a `.pda` with its notes and what's new); API tokens. An app's page lists every
+  version with what's new in it and a download link.
 - **The source** a device reads, at the site's root: `index.json`, `index.sig`, `key.pub`,
   `apps/<id>.json`, `icons/<id>.pbm`, `pkg/<id>.<version>.pda`. It is rebuilt and signed
-  after every change, from each app's newest version.
+  after every change: the index names each app's newest version, and the app's page lists
+  every version (the newest 20) with its size, SHA-256 and what's new.
 - **The API** (for Almanac Studio's Publish): `POST /api/publish` with
   `Authorization: Bearer <token>` and a multipart body (`package`: the file; `notes`:
-  optional, the first paragraph the summary and the rest the description; `id`:
-  optional, else from the file's name); `GET /api/whoami`.
+  optional, the first paragraph the summary and the rest the description; `changes`:
+  optional, what's new in this version; `id`: optional, else from the file's name);
+  `GET /api/whoami`.
 
 ```sh
-curl -H "Authorization: Bearer alm_..." -F package=@tally.pda -F notes=@tally.md \
+curl -H "Authorization: Bearer alm_..." -F package=@tally.pda -F notes=@tally.md -F changes=@tally.changes.md \
      https://store.example/api/publish
 ```
 

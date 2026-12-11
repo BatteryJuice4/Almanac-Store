@@ -53,7 +53,8 @@ fn account(st: &Store, dir: &Path) -> Result<(String, String), String> {
     Ok((password, token))
 }
 
-/// Publishes each app's newest .pda in `seed` that is newer than the store's.
+/// Publishes each app's newest .pda in `seed` that is newer than the store's, with
+/// <id>.md (notes) and <id>.changes.md (what's new) beside it.
 fn seed(st: &Store, account: i64, seed: &Path) -> Result<(), String> {
     let mut newest: std::collections::BTreeMap<String, (String, PathBuf)> = Default::default();
     let entries = fs::read_dir(seed).map_err(|e| format!("{}: {e}", seed.display()))?;
@@ -78,8 +79,9 @@ fn seed(st: &Store, account: i64, seed: &Path) -> Result<(), String> {
         }
         let data = fs::read(&path).map_err(|e| e.to_string())?;
         let notes = fs::read_to_string(path.with_file_name(format!("{id}.md"))).unwrap_or_default();
+        let changes = fs::read_to_string(path.with_file_name(format!("{id}.changes.md"))).unwrap_or_default();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        match st.publish(account, Some(&id), &name, &data, Some(&notes)) {
+        match st.publish(account, Some(&id), &name, &data, Some(&notes), Some(&changes)) {
             Ok(_) => added += 1,
             Err(e) => eprintln!("  {name}: {e}"),
         }

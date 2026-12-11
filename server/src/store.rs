@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use rusqlite::{params, Connection, OptionalExtension};
-use store_core::{build_source, package, split_notes, version_cmp, Key, Listing};
+use store_core::{build_source, package, split_notes, unhex, version_cmp, Key, Listing, OldVersion, CHANGES_MAX, PAGE_VERSIONS};
 
 /// The longest summary (a catalog line) and description (the device reads an app's page
 /// into 16 KB).
@@ -37,9 +37,15 @@ pub type Shared = Arc<Store>;
 pub struct Version {
     pub version: String,
     pub size: i64,
+    pub sha256: String,
     pub summary: String,
     pub description: String,
     pub published: String,
+    /// What's new in it (Markdown; may be empty).
+    pub changes: String,
+    /// pda.h's version and the lowest revision it needs (from its manifest).
+    pub api: Option<i64>,
+    pub revision: Option<i64>,
 }
 
 /// An app with its newest version and package, for the website.
@@ -87,6 +93,28 @@ CREATE TABLE IF NOT EXISTS versions (
     PRIMARY KEY (app, version));
 ";
 
+/// Columns added since the first schema (2026-12-10: what's new, and each version's
+/// pda.h needs, for the app pages' version lists).
+const ADDED: &[(&str, &str)] = &[
+    ("versions", "changes TEXT NOT NULL DEFAULT ''"),
+    ("versions", "api INTEGER"),
+    ("versions", "revision INTEGER"),
+];
+
+fn add_columns(db: &Connection) -> Result<(), String> {
+    for (table, col) in ADDED {
+        let name = col.split(' ').next().unwrap();
+        let has: bool = db
+            .prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"))
+            .and_then(|mut q| q.exists([name]))
+            .map_err(|e| e.to_string())?;
+        if !has {
+            db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col}")).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -113,6 +141,7 @@ impl Store {
         write_secret(&dir.join("store.key"), &key.file_text())?;
         let db = Connection::open(dir.join("store.db")).map_err(|e| e.to_string())?;
         db.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+        add_columns(&db)?;
         db.execute("INSERT INTO settings VALUES ('name', ?1)", [name]).map_err(|e| e.to_string())?;
         Ok(key)
     }
@@ -130,6 +159,7 @@ impl Store {
         let db = Connection::open(dir.join("store.db")).map_err(|e| e.to_string())?;
         db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;").map_err(|e| e.to_string())?;
         db.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+        add_columns(&db)?;
         db.execute("INSERT OR IGNORE INTO settings VALUES ('name', 'Almanac Store')", []).map_err(|e| e.to_string())?;
         let mut url = url.to_string();
         if !url.ends_with('/') {
@@ -165,11 +195,21 @@ impl Store {
     pub fn versions(&self, id: &str) -> Vec<Version> {
         let db = self.db.lock().unwrap();
         let mut q = db
-            .prepare("SELECT version, size, summary, description, published FROM versions WHERE app = ?1")
+            .prepare("SELECT version, size, sha256, summary, description, published, changes, api, revision FROM versions WHERE app = ?1")
             .unwrap();
         let mut v: Vec<Version> = q
             .query_map([id], |r| {
-                Ok(Version { version: r.get(0)?, size: r.get(1)?, summary: r.get(2)?, description: r.get(3)?, published: r.get(4)? })
+                Ok(Version {
+                    version: r.get(0)?,
+                    size: r.get(1)?,
+                    sha256: r.get(2)?,
+                    summary: r.get(3)?,
+                    description: r.get(4)?,
+                    published: r.get(5)?,
+                    changes: r.get(6)?,
+                    api: r.get(7)?,
+                    revision: r.get(8)?,
+                })
             })
             .unwrap()
             .filter_map(Result::ok)
@@ -206,13 +246,23 @@ impl Store {
         let mut listings = Vec::new();
         let mut updated = String::new();
         for (id, _) in self.listed() {
-            let Some(v) = self.versions(&id).into_iter().next() else { continue };
+            let mut all = self.versions(&id).into_iter();
+            let Some(v) = all.next() else { continue };
             let file = fs::read(self.package_path(&id, &v.version)).map_err(|e| format!("{id} {}: {e}", v.version))?;
             let package = package::read(&file).map_err(|e| format!("{id} {}: {e}", v.version))?;
             if v.published > updated {
                 updated = v.published.clone();
             }
-            listings.push(Listing { id, file, package, summary: v.summary, description: v.description, updated: v.published });
+            let mut older = Vec::new();
+            for o in all.take(PAGE_VERSIONS - 1) {
+                let Some(sha) = unhex(&o.sha256).and_then(|b| <[u8; 32]>::try_from(b).ok()) else { continue };
+                let (api, revision) = match o.api {
+                    Some(a) => (a, o.revision),
+                    None => self.needs_of(&id, &o.version),
+                };
+                older.push(OldVersion { version: o.version, size: o.size as u64, sha256: sha, date: o.published, changes: o.changes, api, revision, file: None });
+            }
+            listings.push(Listing { id, file, package, summary: v.summary, description: v.description, updated: v.published, changes: v.changes, older });
         }
         if updated.is_empty() {
             updated = store_core::today();
@@ -223,11 +273,23 @@ impl Store {
         Ok(())
     }
 
+    /// A version's pda.h needs from its package, saved for next time (versions published
+    /// before the columns were added).
+    fn needs_of(&self, id: &str, version: &str) -> (i64, Option<i64>) {
+        let Some(p) = fs::read(self.package_path(id, version)).ok().and_then(|d| package::read(&d).ok()) else { return (1, None) };
+        let (api, rev) = (p.api(), p.manifest["revision"].as_i64());
+        let _ = self.db.lock().unwrap().execute(
+            "UPDATE versions SET api = ?3, revision = ?4 WHERE app = ?1 AND version = ?2",
+            params![id, version, api, rev],
+        );
+        (api, rev)
+    }
+
     /// Publishes a package for an account: the id from `id` or the file's name
     /// (`tally.pda`, `tally.1.2.pda`), the summary and description from `notes` (its
-    /// first paragraph, then the rest; the last version's when left out). Returns the
-    /// id and version.
-    pub fn publish(&self, account: i64, id: Option<&str>, file_name: &str, data: &[u8], notes: Option<&str>) -> Result<(String, String), String> {
+    /// first paragraph, then the rest; the last version's when left out) and what's new
+    /// in this version from `changes` (may be empty). Returns the id and version.
+    pub fn publish(&self, account: i64, id: Option<&str>, file_name: &str, data: &[u8], notes: Option<&str>, changes: Option<&str>) -> Result<(String, String), String> {
         let id = match id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(i) if package::valid_id(i) => i.to_string(),
             Some(i) => return Err(format!("\"{i}\" is not an app id (1-24 of a-z, 0-9, - and _)")),
@@ -258,6 +320,10 @@ impl Store {
         if description.len() > DESCRIPTION_MAX {
             return Err(format!("the description is over {DESCRIPTION_MAX} bytes"));
         }
+        let changes = changes.unwrap_or("").trim().replace("\r\n", "\n");
+        if changes.len() > CHANGES_MAX {
+            return Err(format!("what's new is over {CHANGES_MAX} bytes"));
+        }
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(|e| e.to_string())?;
         let row: Option<(i64, i64)> = tx
@@ -280,8 +346,9 @@ impl Store {
         }
         let sha = store_core::hex(&store_core::sha256(data));
         tx.execute(
-            "INSERT INTO versions VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, version, data.len() as i64, sha, summary, description, store_core::today()],
+            "INSERT INTO versions (app, version, size, sha256, summary, description, published, changes, api, revision) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![id, version, data.len() as i64, sha, summary, description, store_core::today(), changes, pkg.api(), pkg.manifest["revision"].as_i64()],
         )
         .map_err(|e| e.to_string())?;
         tx.execute("UPDATE apps SET removed = 0 WHERE id = ?1", [&id]).map_err(|e| e.to_string())?;

@@ -4,10 +4,11 @@
 //!       a new source key: KEYFILE (the secret: keep it safe, never publish it) and
 //!       KEYFILE.pub (the public key, 64 hex digits, given to devices)
 //!   almanac-store build SRC_DIR OUT_DIR --key KEYFILE [--name NAME] [--date YYYY-MM-DD]
-//!       every .pda in SRC_DIR (the newest version of each app), checked as the device
-//!       checks them, with <id>.md beside it for the summary (first paragraph) and the
-//!       description; OUT_DIR becomes a source any web host (or a GitHub repository's
-//!       almanac/ folder) can serve
+//!       every .pda in SRC_DIR, checked as the device checks them: each app's newest
+//!       version is listed, the ones before it (up to 19) offered on its page. Beside them:
+//!       <id>.md, the summary (first paragraph) and the description; <id>.changes.md, what's
+//!       new in the newest version, or <id>.<version>.changes.md for any version. OUT_DIR
+//!       becomes a source any web host (or a GitHub repository's almanac/ folder) can serve
 //!   almanac-store verify OUT_DIR --pub PUBFILE|HEX
 //!       checks a source as a device would: the index's signature, then every package's,
 //!       page's and icon's SHA-256
@@ -17,7 +18,7 @@ use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
-use store_core::{build_source, fingerprint, hex, sha256, today, unhex, verify, version_cmp, Key, Listing};
+use store_core::{build_source, date_of, fingerprint, hex, sha256, today, unhex, verify, version_cmp, Key, Listing, OldVersion, CHANGES_MAX, PAGE_VERSIONS};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -80,7 +81,8 @@ fn build(src: &str, out: &str, args: &[String]) -> Result<(), String> {
         .ok_or_else(|| format!("{keyfile}: not a key file"))?;
     let name = option(args, "--name").unwrap_or("Almanac apps");
     let date = option(args, "--date").map(str::to_string).unwrap_or_else(today);
-    let mut newest: BTreeMap<String, Listing> = BTreeMap::new();
+    // every package of each app: (version, file, package, file time)
+    let mut all: BTreeMap<String, Vec<(String, Vec<u8>, store_core::Package, String)>> = BTreeMap::new();
     let mut names: Vec<_> = fs::read_dir(src).map_err(|e| format!("{src}: {e}"))?.filter_map(|e| e.ok()).collect();
     names.sort_by_key(|e| e.file_name());
     let mut refused = 0;
@@ -96,15 +98,49 @@ fn build(src: &str, out: &str, args: &[String]) -> Result<(), String> {
                 continue;
             }
         };
+        let when = e.metadata().and_then(|m| m.modified()).map(date_of).unwrap_or_else(|_| date.clone());
+        let list = all.entry(id).or_default();
+        let v = package.version();
+        if list.iter().any(|(old, ..)| version_cmp(old, &v).is_eq()) {
+            eprintln!("almanac-store: {fname}: version {v} is there twice; left out");
+            continue;
+        }
+        list.push((v, data, package, when));
+    }
+    let changes_of = |id: &str, version: &str, newest: bool| -> Result<String, String> {
+        let mut t = fs::read_to_string(Path::new(src).join(format!("{id}.{version}.changes.md"))).unwrap_or_default();
+        if t.trim().is_empty() && newest {
+            t = fs::read_to_string(Path::new(src).join(format!("{id}.changes.md"))).unwrap_or_default();
+        }
+        let t = t.trim().to_string();
+        if t.len() > CHANGES_MAX {
+            return Err(format!("{id} {version}: what's new is over {CHANGES_MAX} bytes"));
+        }
+        Ok(t)
+    };
+    let mut newest: BTreeMap<String, Listing> = BTreeMap::new();
+    for (id, mut list) in all {
+        list.sort_by(|a, b| version_cmp(&b.0, &a.0));
+        list.truncate(PAGE_VERSIONS);
+        let mut it = list.into_iter();
+        let (version, file, package, _) = it.next().unwrap();
         let notes = fs::read_to_string(Path::new(src).join(format!("{id}.md"))).unwrap_or_default();
         let (summary, description) = store_core::split_notes(&notes);
-        let l = Listing { id: id.clone(), file: data, package, summary, description, updated: date.clone() };
-        match newest.get(&id) {
-            Some(old) if version_cmp(&old.package.version(), &l.package.version()).is_ge() => {}
-            _ => {
-                newest.insert(id, l);
-            }
+        let changes = changes_of(&id, &version, true)?;
+        let mut older = Vec::new();
+        for (v, f, p, when) in it {
+            older.push(OldVersion {
+                changes: changes_of(&id, &v, false)?,
+                size: f.len() as u64,
+                sha256: sha256(&f),
+                date: when,
+                api: p.api(),
+                revision: p.manifest["revision"].as_i64(),
+                file: Some(f),
+                version: v,
+            });
         }
+        newest.insert(id.clone(), Listing { id, file, package, summary, description, updated: date.clone(), changes, older });
     }
     let listings: Vec<Listing> = newest.into_values().collect();
     let files = build_source(name, &date, &listings, &key, None);
@@ -113,7 +149,8 @@ fn build(src: &str, out: &str, args: &[String]) -> Result<(), String> {
         fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
         fs::write(&p, bytes).map_err(|e| format!("{}: {e}", p.display()))?;
     }
-    println!("{out}: {} app(s), {} left out; signed by {}", listings.len(), refused, fingerprint(&key.public()));
+    let versions: usize = listings.iter().map(|l| 1 + l.older.len()).sum();
+    println!("{out}: {} app(s), {versions} version(s), {refused} left out; signed by {}", listings.len(), fingerprint(&key.public()));
     Ok(())
 }
 
@@ -138,6 +175,11 @@ fn verify_cmd(dir: &str, args: &[String]) -> Result<(), String> {
             (format!("apps/{id}.json"), a["page_sha256"].as_str()),
             (format!("icons/{id}.pbm"), a["icon_sha256"].as_str()),
         ];
+        let page: serde_json::Value = fs::read(d.join(format!("apps/{id}.json"))).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut checks = checks.to_vec();
+        for v in page["versions"].as_array().into_iter().flatten().skip(1) {
+            checks.push((format!("pkg/{id}.{}.pda", v["version"].as_str().unwrap_or("")), v["sha256"].as_str()));
+        }
         for (rel, want) in checks {
             let Some(want) = want else { continue };
             match fs::read(d.join(&rel)) {

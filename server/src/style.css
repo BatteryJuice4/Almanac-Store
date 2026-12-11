@@ -38,3 +38,10 @@ table.facts th { text-align: left; padding: .2rem 1rem .2rem 0; vertical-align: 
 table.facts td { padding: .2rem 0; }
 .error { border: 2px solid var(--ink); padding: .5rem .8rem; font-weight: 700; }
 .note { border: 1px dashed var(--ink); padding: .5rem .8rem; }
+
+details.new { margin: 0.5em 0 1em; border: 1px solid #000; padding: 0.3em 0.6em; }
+details summary { cursor: pointer; }
+details.new summary { font-weight: bold; }
+.changes { padding: 0.2em 0 0.2em 1em; }
+ul.versions { list-style: none; padding-left: 0.5em; }
+ul.versions > li:not(:has(details)) { padding-left: 1.1em; }

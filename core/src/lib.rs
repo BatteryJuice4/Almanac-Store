@@ -20,7 +20,34 @@ pub struct Listing {
     pub summary: String,
     pub description: String,
     pub updated: String, // YYYY-MM-DD
+    /// What's new in this version (Markdown; may be empty).
+    pub changes: String,
+    /// The versions before it, newest first (the page lists them so a device can go
+    /// back to one; their packages are checked by the SHA-256 the signed page gives).
+    pub older: Vec<OldVersion>,
 }
+
+/// An earlier version of a listed app.
+pub struct OldVersion {
+    pub version: String,
+    pub size: u64,
+    pub sha256: [u8; 32],
+    pub date: String, // YYYY-MM-DD
+    pub changes: String,
+    pub api: i64,
+    pub revision: Option<i64>,
+    /// The package, when the source's files are written out (`almanac-store build`);
+    /// None when they are served from elsewhere (the server's packages/).
+    pub file: Option<Vec<u8>>,
+}
+
+/// The longest "What's new" text a version may have.
+pub const CHANGES_MAX: usize = 2000;
+/// An app page lists at most this many versions, the newest first.
+pub const PAGE_VERSIONS: usize = 20;
+/// Older versions' changes are left off a page past this size (the device reads a
+/// page into 64 KB).
+pub const PAGE_BUDGET: usize = 48 * 1024;
 
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -49,7 +76,12 @@ pub fn split_notes(text: &str) -> (String, String) {
 
 /// Today's date (UTC) from the system clock, as YYYY-MM-DD.
 pub fn today() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    date_of(std::time::SystemTime::now())
+}
+
+/// A time's date (UTC), as YYYY-MM-DD.
+pub fn date_of(t: std::time::SystemTime) -> String {
+    let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let days = (secs / 86400) as i64;
     // days since 1970-01-01 to a civil date (Howard Hinnant's algorithm)
     let z = days + 719468;
@@ -151,14 +183,40 @@ pub fn build_source(name: &str, updated: &str, listings: &[Listing], key: &Key, 
         let p = &l.package;
         let m = &p.manifest;
         let version = p.version();
-        let page = json!({
+        let mut versions = vec![json!({
+            "version": version, "date": l.updated, "size": l.file.len(),
+            "sha256": hex(&sha256(&l.file)), "api": p.api(), "changes": l.changes,
+        })];
+        if let Some(r) = m["revision"].as_i64() {
+            versions[0]["revision"] = json!(r);
+        }
+        for o in l.older.iter().take(PAGE_VERSIONS - 1) {
+            let mut v = json!({
+                "version": o.version, "date": o.date, "size": o.size,
+                "sha256": hex(&o.sha256), "api": o.api, "changes": o.changes,
+            });
+            if let Some(r) = o.revision {
+                v["revision"] = json!(r);
+            }
+            versions.push(v);
+            if let Some(f) = &o.file {
+                files.insert(format!("pkg/{}.{}.pda", l.id, o.version), f.clone());
+            }
+        }
+        let mut page = json!({
             "id": l.id, "name": m["name"], "version": version, "author": m["author"],
-            "summary": l.summary, "description": l.description,
+            "summary": l.summary, "description": l.description, "changes": l.changes,
             "categories": p.strings("categories"), "languages": p.strings("languages"),
             "needs": p.needs(), "files": p.files.len(),
             "unpacked": p.files.values().map(|f| f.len()).sum::<usize>(),
-            "native": m["native"].is_string(),
+            "native": m["native"].is_string(), "versions": versions,
         });
+        // a page too big for the device loses its oldest versions' changes first
+        let mut n = page["versions"].as_array().unwrap().len();
+        while n > 1 && serde_json::to_vec_pretty(&page).unwrap().len() > PAGE_BUDGET {
+            n -= 1;
+            page["versions"][n]["changes"] = json!("");
+        }
         let page = serde_json::to_vec_pretty(&page).unwrap();
         let mut entry = json!({
             "id": l.id, "kind": "app", "name": m["name"], "version": version,
@@ -216,5 +274,30 @@ mod tests {
         assert_eq!(version_cmp("1.0", "1.0.1"), Less);
         assert_eq!(today().len(), 10);
         assert_eq!(split_notes("Short one.\nStill.\n\nLong text."), ("Short one. Still.".into(), "Long text.".into()));
+    }
+
+    #[test]
+    fn page_lists_versions() {
+        let zip = package::tests::zip(&[("manifest.json", br#"{"name":"T","version":"1.1","api":1}"#.as_slice()), ("main.lua", b"x")]);
+        let pkg = package::read(&zip).unwrap();
+        let old = OldVersion {
+            version: "1.0".into(), size: 3, sha256: sha256(b"old"), date: "2026-12-01".into(),
+            changes: "First.".into(), api: 1, revision: Some(5), file: Some(b"old".to_vec()),
+        };
+        let l = Listing {
+            id: "t".into(), file: zip.clone(), package: pkg, summary: "S".into(), description: "D".into(),
+            updated: "2026-12-10".into(), changes: "Faster.".into(), older: vec![old],
+        };
+        let files = build_source("x", "2026-12-10", &[l], &Key::from_seed([1; 32]), None);
+        let page: serde_json::Value = serde_json::from_slice(&files["apps/t.json"]).unwrap();
+        assert_eq!(page["changes"], "Faster.");
+        let v = page["versions"].as_array().unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0]["version"], "1.1");
+        assert_eq!(v[0]["sha256"], hex(&sha256(&zip)));
+        assert_eq!(v[1]["version"], "1.0");
+        assert_eq!(v[1]["revision"], 5);
+        assert_eq!(v[1]["changes"], "First.");
+        assert_eq!(files["pkg/t.1.0.pda"], b"old");
     }
 }
