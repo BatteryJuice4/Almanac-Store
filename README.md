@@ -27,6 +27,33 @@ Packages the device would refuse are left out, with the reason.
 **Keep the `.key` file secret** (it is written readable by you only, and `.gitignore`
 leaves `*.key` out). Whoever has it can publish apps that devices trust from your source.
 
+## A store on this computer, for testing
+
+Until the real store is online, run one locally:
+
+```sh
+tools/devstore.sh                         # or: tools/devstore.sh DATA_DIR --listen 0.0.0.0:8080
+```
+
+It builds `almanac-server`, packs the OS's Lua SDK examples (`os/sdk/examples/`) into
+`.pda` files with short notes, and runs `almanac-server dev`, which:
+
+- makes the store in `dev-store/` (left out of git) the first time, with its own key;
+- makes a test account (`dev@almanac.test`) and an API token, kept in
+  `dev-store/dev-account.txt`;
+- publishes the examples (only versions newer than the store has);
+- writes `dev-store/simulator.txt`: `pda-sim --script dev-store/simulator.txt` joins the
+  simulator's Wi-Fi, adds this store as a source (its key pinned as if compared) and opens
+  Store;
+- serves it at `http://127.0.0.1:8080/` and prints the address, the key's fingerprint, the
+  password, the token, and what to type in the simulator, Studio (Publish to Store) and
+  Desktop (App Store).
+
+Stop it with Ctrl+C; everything is kept for next time. Delete `dev-store/` to start
+again (a new key: sources added before must be added again). With `--listen
+0.0.0.0:8080` an Almanac on the same Wi-Fi reaches it at this computer's address (printed).
+It is plain HTTP and for testing only.
+
 ## Running the store's server
 
 ```sh

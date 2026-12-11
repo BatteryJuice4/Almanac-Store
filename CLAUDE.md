@@ -13,6 +13,8 @@ choices of 2026-12-10 are in `os/docs/store.md` and `os/docs/decisions.md`).
   everything with `esc`, Markdown only through `markdown` (raw HTML shown as text, links
   only to http(s) and mailto). Every form that changes something carries the session's
   `csrf`. Run `cargo test` (the flow test signs up, publishes and checks the signed source).
+- `tools/devstore.sh` (`almanac-server dev`, `server/src/dev.rs`) runs a store on this PC
+  for testing until the real one is online; its data is in `dev-store/` (ignored).
 - Never commit a secret key (`*.key`). Test keys are made by tests from fixed seeds.
 - Build with `CARGO_INCREMENTAL=0`; the project drive is small (check `df -h` first).
 - Commits end with the co-author line the session gives.
