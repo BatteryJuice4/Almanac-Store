@@ -1,0 +1,11 @@
+[package]
+name = "almanac-store"
+description = "Makes and checks Almanac app store sources: almanac-store keygen | build | verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+store-core = { path = "../core" }
+getrandom = "0.2"
+serde_json = "1"

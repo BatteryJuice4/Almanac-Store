@@ -1,0 +1,12 @@
+[package]
+name = "store-core"
+description = "The Almanac app store's formats: packages, the signed index (os/docs/store.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ed25519-dalek = "2"
+miniz_oxide = "0.8"
+serde_json = "1"
+sha2 = "0.10"

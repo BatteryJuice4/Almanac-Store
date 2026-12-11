@@ -1,0 +1,171 @@
+//! The Almanac app store's formats (the OS's docs/store.md): one-file packages, and a
+//! source: `index.json` signed by `index.sig` (Ed25519), the apps' pages, icons and
+//! packages, all static files any web host can serve.
+
+pub mod package;
+
+use std::collections::BTreeMap;
+
+use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+pub use package::Package;
+
+/// An app put in a source: its package and what the store says about it.
+pub struct Listing {
+    pub id: String,
+    pub file: Vec<u8>, // the .pda file's bytes
+    pub package: Package,
+    pub summary: String,
+    pub description: String,
+    pub updated: String, // YYYY-MM-DD
+}
+
+pub fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn unhex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+pub fn sha256(b: &[u8]) -> [u8; 32] {
+    Sha256::digest(b).into()
+}
+
+/// Splits `<id>.md`: its first paragraph is the summary, the rest the description.
+pub fn split_notes(text: &str) -> (String, String) {
+    let text = text.trim();
+    match text.split_once("\n\n") {
+        Some((a, b)) => (a.replace('\n', " ").trim().to_string(), b.trim().to_string()),
+        None => (text.replace('\n', " "), String::new()),
+    }
+}
+
+/// A source's key (the signing half stays with the source's owner).
+pub struct Key(SigningKey);
+
+impl Key {
+    pub fn from_seed(seed: [u8; 32]) -> Key {
+        Key(SigningKey::from_bytes(&seed))
+    }
+
+    /// A key file: the 32-byte seed as 64 hex digits.
+    pub fn from_file_text(t: &str) -> Option<Key> {
+        let b: [u8; 32] = unhex(t)?.try_into().ok()?;
+        Some(Key::from_seed(b))
+    }
+
+    pub fn file_text(&self) -> String {
+        hex(self.0.as_bytes()) + "\n"
+    }
+
+    pub fn public(&self) -> [u8; 32] {
+        self.0.verifying_key().to_bytes()
+    }
+
+    pub fn sign(&self, data: &[u8]) -> [u8; 64] {
+        self.0.sign(data).to_bytes()
+    }
+}
+
+/// Whether `sig` signs `data` with public key `public`.
+pub fn verify(public: &[u8; 32], data: &[u8], sig: &[u8; 64]) -> bool {
+    let Ok(k) = VerifyingKey::from_bytes(public) else { return false };
+    k.verify(data, &ed25519_dalek::Signature::from_bytes(sig)).is_ok()
+}
+
+/// A key's fingerprint as the device shows it: the SHA-256's first 16 bytes in eight
+/// groups of four consonants (easy to read out and compare).
+pub fn fingerprint(public: &[u8; 32]) -> String {
+    const L: &[u8] = b"bcdfghjklmnpqrstvwxz";
+    let h = sha256(public);
+    let mut out = String::new();
+    for g in 0..8 {
+        if g > 0 {
+            out.push(' ');
+        }
+        let mut v = u16::from_be_bytes([h[g * 2], h[g * 2 + 1]]) as u32;
+        for _ in 0..4 {
+            out.push(L[(v % 20) as usize] as char);
+            v /= 20;
+        }
+    }
+    out
+}
+
+/// The source's files (path -> bytes): index.json, index.sig, apps/<id>.json,
+/// icons/<id>.pbm, pkg/<id>.<version>.pda. Apps sorted by id.
+pub fn build_source(name: &str, updated: &str, listings: &[Listing], key: &Key, next_key: Option<[u8; 32]>) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut apps = Vec::new();
+    let mut sorted: Vec<&Listing> = listings.iter().collect();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    for l in sorted {
+        let p = &l.package;
+        let m = &p.manifest;
+        let version = p.version();
+        let page = json!({
+            "id": l.id, "name": m["name"], "version": version, "author": m["author"],
+            "summary": l.summary, "description": l.description,
+            "categories": p.strings("categories"), "languages": p.strings("languages"),
+            "needs": p.needs(), "files": p.files.len(),
+            "unpacked": p.files.values().map(|f| f.len()).sum::<usize>(),
+            "native": m["native"].is_string(),
+        });
+        let page = serde_json::to_vec_pretty(&page).unwrap();
+        let mut entry = json!({
+            "id": l.id, "kind": "app", "name": m["name"], "version": version,
+            "api": p.api(), "author": m["author"].as_str().unwrap_or(""),
+            "summary": l.summary, "categories": p.strings("categories"),
+            "languages": p.strings("languages"), "needs": p.needs(),
+            "size": l.file.len(), "sha256": hex(&sha256(&l.file)),
+            "page_sha256": hex(&sha256(&page)), "price": 0, "updated": l.updated,
+        });
+        if m["names"].is_object() {
+            entry["names"] = m["names"].clone();
+        }
+        if let Some(r) = m["revision"].as_i64() {
+            entry["revision"] = json!(r);
+        }
+        if let Some(icon) = p.files.get("icon.pbm") {
+            entry["icon_sha256"] = json!(hex(&sha256(icon)));
+            files.insert(format!("icons/{}.pbm", l.id), icon.clone());
+        }
+        files.insert(format!("apps/{}.json", l.id), page);
+        files.insert(format!("pkg/{}.{}.pda", l.id, version), l.file.clone());
+        apps.push(entry);
+    }
+    let index = json!({
+        "store": 1, "name": name, "updated": updated,
+        "next_key": next_key.map(|k| Value::String(hex(&k))).unwrap_or(Value::Null),
+        "apps": apps,
+    });
+    let mut text = serde_json::to_vec(&index).unwrap();
+    text.push(b'\n');
+    files.insert("index.sig".into(), key.sign(&text).to_vec());
+    files.insert("index.json".into(), text);
+    files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_and_notes() {
+        let k = Key::from_seed([7; 32]);
+        let k2 = Key::from_file_text(&k.file_text()).unwrap();
+        assert_eq!(k.public(), k2.public());
+        let s = k.sign(b"index");
+        assert!(verify(&k.public(), b"index", &s));
+        assert!(!verify(&k.public(), b"indeX", &s));
+        assert_eq!(fingerprint(&k.public()).len(), 39);
+        assert_eq!(split_notes("Short one.\nStill.\n\nLong text."), ("Short one. Still.".into(), "Long text.".into()));
+    }
+}
