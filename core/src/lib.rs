@@ -99,7 +99,7 @@ pub fn fingerprint(public: &[u8; 32]) -> String {
     out
 }
 
-/// The source's files (path -> bytes): index.json, index.sig, apps/<id>.json,
+/// The source's files (path -> bytes): index.json, index.sig, key.pub, apps/<id>.json,
 /// icons/<id>.pbm, pkg/<id>.<version>.pda. Apps sorted by id.
 pub fn build_source(name: &str, updated: &str, listings: &[Listing], key: &Key, next_key: Option<[u8; 32]>) -> BTreeMap<String, Vec<u8>> {
     let mut files = BTreeMap::new();
@@ -148,6 +148,9 @@ pub fn build_source(name: &str, updated: &str, listings: &[Listing], key: &Key, 
     });
     let mut text = serde_json::to_vec(&index).unwrap();
     text.push(b'\n');
+    // the public key, for adding the source on a device: it shows the fingerprint to be
+    // compared with the one the source's owner publishes (trust on first use)
+    files.insert("key.pub".into(), format!("{}\n", hex(&key.public())).into_bytes());
     files.insert("index.sig".into(), key.sign(&text).to_vec());
     files.insert("index.json".into(), text);
     files
