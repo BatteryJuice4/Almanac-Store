@@ -119,4 +119,7 @@ published).
 
 ## Licence
 
-MIT. Third-party crates: `docs/third-party.md`.
+GNU Affero GPL version 3 or later ([LICENSE](LICENSE)), copyright (c) 2026 Ray3: like the GPL, and
+who runs a changed version as a service offers its source to the people using it (the website's
+"Source code" link: point it at yours). Contributions come under the same terms. The apps and
+plugins a store offers keep their own licences. Third-party crates: `docs/third-party.md`.

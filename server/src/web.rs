@@ -20,6 +20,10 @@ use crate::auth::{User, PASSWORD_MIN};
 use crate::store::{valid_version, Shared, SUMMARY_MAX};
 use store_core::CHANGES_MAX;
 
+/// The site's own source, linked on every page (AGPL section 13). Running a changed version?
+/// Point this at your source.
+const SOURCE_URL: &str = "https://github.com/BatteryJuice4/Almanac-Store";
+
 const COOKIE: &str = "almanac_session";
 /// The biggest package is a plugin's (an app's are held to 4 MB when read); uploads get a
 /// little room over that.
@@ -136,7 +140,8 @@ fn page(st: &Shared, user: Option<&User>, title: &str, body: &str) -> Response {
 <title>{title}</title><link rel=\"stylesheet\" href=\"/style.css\"></head><body>\
 <header><a class=\"brand\" href=\"/\">{name}</a><nav>{nav}</nav></header><main>{body}</main>\
 <footer><p>Add this store on your Almanac: open <b>Store</b>, tap <b>Sources</b>, then <b>Add...</b>, and type <code>{url}</code>. \
-Check that the key's fingerprint it shows is <code>{fp}</code>.</p></footer></body></html>",
+Check that the key's fingerprint it shows is <code>{fp}</code>.</p>\
+<p><a href=\"{SOURCE_URL}\">Source code</a> of this site (GNU Affero GPL).</p></footer></body></html>",
         url = esc(&st.url),
         fp = fingerprint(&st.key.public()),
     );
