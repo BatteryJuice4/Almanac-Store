@@ -2,7 +2,7 @@
 //! source's files.
 //!
 //! Source (what devices read): /index.json, /index.sig, /key.pub, /apps/<id>.json,
-//! /icons/<id>.pbm, /pkg/<id>.<version>.pda. Website: /, /app/<id>, /author/<name>,
+//! /icons/<id>.pbm, /pkg/<id>.<version>.pda (a Studio plugin's: .png, .zip). Website: /, /app/<id>, /author/<name>,
 //! /signup, /login, /logout, /account, /publish. API: POST /api/publish and
 //! GET /api/whoami with `Authorization: Bearer <token>`.
 
@@ -14,15 +14,16 @@ use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use serde::Deserialize;
 use serde_json::json;
-use store_core::{fingerprint, package};
+use store_core::{fingerprint, package, plugin, Kind};
 
 use crate::auth::{User, PASSWORD_MIN};
 use crate::store::{valid_version, Shared, SUMMARY_MAX};
 use store_core::CHANGES_MAX;
 
 const COOKIE: &str = "almanac_session";
-/// A package is at most 4 MB unpacked; uploads get a little room over that.
-pub const UPLOAD_MAX: usize = 5 * 1024 * 1024;
+/// The biggest package is a plugin's (an app's are held to 4 MB when read); uploads get a
+/// little room over that.
+pub const UPLOAD_MAX: usize = plugin::MAX_PACKED + 1024 * 1024;
 
 pub fn router(st: Shared) -> Router {
     Router::new()
@@ -170,7 +171,10 @@ fn size_text(n: i64) -> String {
     }
 }
 
-fn needs_text(n: &str) -> &'static str {
+fn needs_text(kind: Kind, n: &str) -> &'static str {
+    if kind == Kind::Plugin {
+        return plugin::permission_text(n);
+    }
     match n {
         "net" => "the network",
         "records" => "your Date Book, To Do and Address records",
@@ -197,11 +201,24 @@ fn app_row(a: &crate::store::AppInfo) -> String {
 struct HomeQ {
     q: Option<String>,
     cat: Option<String>,
+    kind: Option<String>,
 }
 
 async fn home(State(st): State<Shared>, h: HeaderMap, Query(q): Query<HomeQ>) -> Response {
     let user = current(&st, &h);
-    let apps = st.apps();
+    let (apps, plugins): (Vec<_>, Vec<_>) = st.apps().into_iter().partition(|a| a.package.kind == Kind::App);
+    let plug = q.kind.as_deref() == Some("plugin");
+    let kinds = if plugins.is_empty() && !plug {
+        String::new()
+    } else {
+        let on = |b: bool| if b { " class=\"on\"" } else { "" };
+        format!(
+            "<p class=\"cats kinds\"><a href=\"/\"{}>Apps for the Almanac</a> <a href=\"/?kind=plugin\"{}>Plugins for Almanac Studio</a></p>",
+            on(!plug),
+            on(plug)
+        )
+    };
+    let (apps, what) = if plug { (plugins, "plugins") } else { (apps, "apps") };
     let mut cats: Vec<String> = apps.iter().flat_map(|a| a.package.strings("categories")).collect();
     cats.sort();
     cats.dedup();
@@ -220,7 +237,8 @@ async fn home(State(st): State<Shared>, h: HeaderMap, Query(q): Query<HomeQ>) ->
         })
         .collect();
     let mut body = format!(
-        "<form class=\"search\" action=\"/\"><input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"Search apps\" aria-label=\"Search apps\"><button>Search</button></form>",
+        "{kinds}<form class=\"search\" action=\"/\">{}<input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"Search {what}\" aria-label=\"Search {what}\"><button>Search</button></form>",
+        if plug { "<input type=\"hidden\" name=\"kind\" value=\"plugin\">" } else { "" },
         esc(q.q.as_deref().unwrap_or(""))
     );
     if !cats.is_empty() {
@@ -237,7 +255,7 @@ async fn home(State(st): State<Shared>, h: HeaderMap, Query(q): Query<HomeQ>) ->
         body.push_str("</p>");
     }
     if shown.is_empty() {
-        body.push_str(if apps.is_empty() { "<p>No apps yet.</p>" } else { "<p>No apps match.</p>" });
+        body.push_str(&format!("<p>No {what} {}.</p>", if apps.is_empty() { "yet" } else { "match" }));
     } else {
         body.push_str("<ul class=\"apps\">");
         for a in shown {
@@ -265,23 +283,28 @@ async fn app_page(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>
         Some(au) if au != a.owner => format!("By {} &middot; published by <a href=\"/author/{}\">{}</a>", esc(au), esc(&url_encode(&a.owner)), esc(&a.owner)),
         _ => format!("By <a href=\"/author/{}\">{}</a>", esc(&url_encode(&a.owner)), esc(&a.owner)),
     };
-    let file = format!("{}.{}.pda", a.id, a.latest.version);
+    let plug = p.kind == Kind::Plugin;
+    let ext = p.kind.ext();
+    let file = format!("{}.{}.{ext}", a.id, a.latest.version);
     let mut facts = vec![
         ("Version", esc(&a.latest.version)),
         ("Updated", esc(&a.latest.published)),
         ("Size", size_text(a.latest.size)),
-        ("Kind", if m["native"].is_string() { "Native app".into() } else { "Lua app".into() }),
+        ("Kind", if plug { "Plugin for Almanac Studio".into() } else if m["native"].is_string() { "Native app".into() } else { "Lua app".into() }),
     ];
     let needs = p.needs();
     facts.push((
         "Asks to use",
-        if needs.is_empty() { "Nothing beyond its own files".into() } else { needs.iter().map(|n| needs_text(n)).collect::<Vec<_>>().join(", ") },
+        if needs.is_empty() { if plug { "Nothing beyond its own commands and settings" } else { "Nothing beyond its own files" }.into() } else { needs.iter().map(|n| needs_text(p.kind, n)).collect::<Vec<_>>().join(", ") },
     ));
-    let mut system = format!("pda.h {}", p.api());
+    let mut system = if plug { format!("Almanac Studio with plugin version {}", p.api()) } else { format!("pda.h {}", p.api()) };
     if let Some(r) = m["revision"].as_i64() {
         system.push_str(&format!(", revision {r} or later"));
     }
     facts.push(("Needs", esc(&system)));
+    if let Some(l) = m["licence"].as_str().filter(|_| plug) {
+        facts.push(("Licence", esc(l)));
+    }
     for (label, key) in [("Languages", "languages"), ("Categories", "categories")] {
         let v = p.strings(key);
         if !v.is_empty() {
@@ -293,7 +316,7 @@ async fn app_page(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>
         .versions(&a.id)
         .iter()
         .map(|v| {
-            let file = format!("{}.{}.pda", a.id, v.version);
+            let file = format!("{}.{}.{ext}", a.id, v.version);
             let line = format!(
                 "{} &middot; {} &middot; {} &middot; <a href=\"/pkg/{f}\">download</a>",
                 esc(&v.version),
@@ -320,10 +343,29 @@ async fn app_page(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>
     let mut body = format!(
         "<div class=\"head\"><img class=\"icon big\" src=\"/icon/{id}.png\" alt=\"\"><div><h1>{name}</h1><p class=\"summary\">{summary}</p><p class=\"by\">{by}</p></div></div>\
 <p><a class=\"button\" href=\"/pkg/{file}\">Download {file}</a></p>\
-{whats_new}<div class=\"desc\">{desc}</div><table class=\"facts\">{facts}</table>\
-<h2>Installing it</h2><p>On your Almanac, open <b>Store</b> (with this store added: see below) and tap <b>{name}</b>. \
-Or copy the downloaded file into the <code>PDA/apps/</code> folder on its card: it is installed the next time the Almanac starts.</p>\
-<h2>Versions</h2><p>An Almanac's Store can install any of these: choose it under Version on the app's page.</p><ul class=\"versions\">{versions}</ul>",
+{own}{whats_new}<div class=\"desc\">{desc}</div><table class=\"facts\">{facts}</table>\
+<h2>Installing it</h2>{how}\
+<h2>Versions</h2><p>{any}</p><ul class=\"versions\">{versions}</ul>",
+        own = if plug && needs.iter().any(|n| n == "helpers") {
+            "<p class=\"note\"><b>This plugin starts its own programs.</b> Almanac Studio can't hold them back: install it only if you trust its author.</p>"
+        } else {
+            ""
+        },
+        how = if plug {
+            format!(
+                "<p>In Almanac Studio, open <b>Plugins &gt; Manage Plugins...</b>, choose <b>Browse</b> (with this store added under Stores: <code>{}</code>) and install <b>{}</b>. \
+Or unpack the downloaded file and drop its folder on Studio's window.</p>",
+                esc(&st.url),
+                esc(name)
+            )
+        } else {
+            format!(
+                "<p>On your Almanac, open <b>Store</b> (with this store added: see below) and tap <b>{}</b>. \
+Or copy the downloaded file into the <code>PDA/apps/</code> folder on its card: it is installed the next time the Almanac starts.</p>",
+                esc(name)
+            )
+        },
+        any = if plug { "Almanac Studio can install any of these." } else { "An Almanac's Store can install any of these: choose it under Version on the app's page." },
         id = esc(&a.id),
         name = esc(name),
         summary = esc(&a.latest.summary),
@@ -367,7 +409,13 @@ async fn author_page(State(st): State<Shared>, h: HeaderMap, Path(name): Path<St
 
 async fn icon_png(State(st): State<Shared>, Path(file): Path<String>) -> Response {
     let id = file.strip_suffix(".png").unwrap_or("");
-    let png = package::valid_id(id).then(|| st.source_file(&format!("icons/{id}.pbm"))).flatten().and_then(|p| crate::png::pbm_to_png(&p));
+    if !package::valid_any_id(id) {
+        return (StatusCode::NOT_FOUND, "not found\n").into_response();
+    }
+    let png = match st.source_file(&format!("icons/{id}.png")) {
+        Some(p) => Some(p), // a plugin's, a PNG as it came
+        None => st.source_file(&format!("icons/{id}.pbm")).and_then(|p| crate::png::pbm_to_png(&p)),
+    };
     match png {
         Some(b) => ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "max-age=3600")], b).into_response(),
         // no icon: a plain frame, as the launcher draws for an app without one
@@ -572,21 +620,22 @@ async fn read_upload(mut mp: Multipart) -> Result<Upload, String> {
         }
     }
     if u.data.is_empty() {
-        return Err("choose a .pda file to publish".into());
+        return Err("choose a package file to publish".into());
     }
     Ok(u)
 }
 
 fn publish_body(u: &User, error: &str, notes: &str, changes: &str, id: &str) -> String {
     format!(
-        "<h1>Publish an app</h1>{err}<p>Choose the app's <code>.pda</code> file (Almanac Studio's Make Package File, <code>cargo pda pack</code> or \
-<code>tools/mkpda.py</code> make one). It is checked as an Almanac checks it, and if it passes it is in the store straight away. \
+        "<h1>Publish an app or a plugin</h1>{err}<p>Choose the app's <code>.pda</code> file (Almanac Studio's Make Package File, <code>cargo pda pack</code> or \
+<code>tools/mkpda.py</code> make one). A plugin for Almanac Studio is a <code>.zip</code> of its folder; Studio's Publish to Store does it for you. \
+It is checked as an Almanac or Studio checks it, and if it passes it is in the store straight away. \
 The first account to publish an id owns it; each new version must have a higher <code>\"version\"</code> in its manifest.</p>\
 <form method=\"post\" action=\"/publish\" enctype=\"multipart/form-data\" class=\"stack\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
-<label>Package <input type=\"file\" name=\"package\" accept=\".pda\" required></label>\
-<label>App id (left empty, it comes from the file's name: <code>tally.pda</code> is <code>tally</code>) <input name=\"id\" maxlength=\"24\" value=\"{id}\"></label>\
+<label>Package <input type=\"file\" name=\"package\" accept=\".pda,.zip\" required></label>\
+<label>App id (left empty, it comes from the file's name: <code>tally.pda</code> is <code>tally</code>; a plugin has its own) <input name=\"id\" maxlength=\"40\" value=\"{id}\"></label>\
 <label>Notes: the first paragraph is the summary (up to {SUMMARY_MAX} characters), the rest the description, in Markdown. \
-Leave them empty to keep the last version's.<textarea name=\"notes\" rows=\"12\">{notes}</textarea></label>\
+Leave them empty to keep the last version's, or for a plugin to use its own description and README.md.<textarea name=\"notes\" rows=\"12\">{notes}</textarea></label>\
 <label>What's new in this version (Markdown, up to {CHANGES_MAX} bytes; may be empty). The Store shows it with the update.\
 <textarea name=\"changes\" rows=\"6\" maxlength=\"{CHANGES_MAX}\">{changes}</textarea></label>\
 <button>Publish</button></form>",
@@ -682,27 +731,29 @@ async fn key_pub(State(st): State<Shared>) -> Response {
 }
 
 async fn app_json(State(st): State<Shared>, Path(file): Path<String>) -> Response {
-    match file.strip_suffix(".json").filter(|id| package::valid_id(id)) {
+    match file.strip_suffix(".json").filter(|id| package::valid_any_id(id)) {
         Some(id) => source(&st, &format!("apps/{id}.json"), "application/json"),
         None => (StatusCode::NOT_FOUND, "not found\n").into_response(),
     }
 }
 
 async fn icon_pbm(State(st): State<Shared>, Path(file): Path<String>) -> Response {
-    match file.strip_suffix(".pbm").filter(|id| package::valid_id(id)) {
-        Some(id) => source(&st, &format!("icons/{id}.pbm"), "image/x-portable-bitmap"),
-        None => (StatusCode::NOT_FOUND, "not found\n").into_response(),
+    match file.rsplit_once('.').filter(|(id, _)| package::valid_any_id(id)) {
+        Some((id, "pbm")) => source(&st, &format!("icons/{id}.pbm"), "image/x-portable-bitmap"),
+        Some((id, "png")) => source(&st, &format!("icons/{id}.png"), "image/png"),
+        _ => (StatusCode::NOT_FOUND, "not found\n").into_response(),
     }
 }
 
 async fn pkg_file(State(st): State<Shared>, Path(file): Path<String>) -> Response {
     let not_found = || (StatusCode::NOT_FOUND, "not found\n").into_response();
-    let Some(stem) = file.strip_suffix(".pda") else { return not_found() };
+    let Some((stem, ext)) = file.rsplit_once('.') else { return not_found() };
     let Some((id, version)) = stem.split_once('.') else { return not_found() };
-    if !package::valid_id(id) || !valid_version(version) || !st.listed().iter().any(|(a, _)| a == id) {
+    if !package::valid_any_id(id) || !valid_version(version) {
         return not_found();
     }
-    match tokio::fs::read(st.package_path(id, version)).await {
+    let Some(kind) = st.listed().iter().find(|(a, _, k)| a == id && k.ext() == ext).map(|l| l.2) else { return not_found() };
+    match tokio::fs::read(st.package_path(kind, id, version)).await {
         Ok(b) => (
             [
                 (header::CONTENT_TYPE, "application/octet-stream".to_string()),

@@ -9,6 +9,9 @@ choices of 2026-12-10 are in `os/docs/store.md` and `os/docs/decisions.md`).
   user: they are file formats), then here.
 - `store-core` must agree with the device: keep the rules in `core/src/package.rs` in step
   with `pkgzip.c`, and the index's keys with `store_idx.c`.
+- Plugins for Almanac Studio (`core/src/plugin.rs`) follow Studio's rules: keep them in step
+  with `PluginInfo::read` and `src/pluginpackage.cpp` there (permissions, ids, limits). They
+  share the apps' table and ids (`apps.kind`).
 - The server's pages are made in `server/src/web.rs` (no templates, no scripts): escape
   everything with `esc`, Markdown only through `markdown` (raw HTML shown as text, links
   only to http(s) and mailto). Every form that changes something carries the session's

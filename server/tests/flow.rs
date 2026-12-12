@@ -311,3 +311,71 @@ async fn publishing() {
     let st = Store::with_key(&dir, "http://store.test/", Key::from_seed([42; 32])).unwrap();
     assert_eq!(st.versions("tally").len(), 3);
 }
+
+fn plugin(id: &str, version: &str, more: &str) -> Vec<u8> {
+    let json = format!(
+        r#"{{"id": "{id}", "name": "Word Count", "version": "{version}", "author": "Ann", "studio_api": 1, "licence": "MIT",
+            "description": "Counts an app's words.", "permissions": ["project.read"{more}]}}"#
+    );
+    let f = |n: &str| format!("{id}/{n}");
+    zip(&[
+        (&f("plugin.json"), json.as_bytes()),
+        (&f("main.lua"), b"studio.log('hi')\n"),
+        (&f("README.md"), b"# Word Count\n\nCounts **words**.\n"),
+        (&f("icon.png"), b"\x89PNG\r\n\x1a\nrest"),
+    ])
+}
+
+#[tokio::test]
+async fn plugins() {
+    let t = T::new("plugins");
+    let ann = t.sign_up("ann@example.com", "Ann").await;
+    let bearer = format!("Bearer {}", t.token(&ann).await);
+    let auth = ("authorization", bearer.as_str());
+    let r = t.upload("/api/publish", auth, &[("notes", "Counts taps.")], Some(("tally.pda", &app("Tally", "1.0")))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(!t.get("/", "").await.text().contains("kind=plugin"), "no plugins yet: not mentioned");
+
+    // its id, summary and description are its own
+    let id = "word-count-for-almanac-apps"; // longer than an app's may be
+    let v1 = plugin(id, "1.0.0", "");
+    assert!(t.upload("/api/publish", auth, &[("id", "other")], Some(("x.zip", &v1))).await.text().contains("own id"));
+    let r = t.upload("/api/publish", auth, &[], Some(("anything.zip", &v1))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(t.upload("/api/publish", auth, &[], Some(("x.zip", &plugin("tally", "2.0", "")))).await.text().contains("an app's"));
+
+    let idx = t.index().await;
+    let a = idx["apps"].as_array().unwrap().iter().find(|a| a["kind"] == "plugin").unwrap();
+    assert_eq!((a["id"].as_str(), a["for"].as_str(), a["api"].as_i64()), (Some(id), Some("studio"), Some(1)));
+    assert_eq!((a["summary"].as_str(), a["needs"][0].as_str()), (Some("Counts an app's words."), Some("project.read")));
+    let pkg = t.get(&format!("/pkg/{id}.1.0.0.zip"), "").await;
+    assert_eq!(a["sha256"].as_str().unwrap(), hex(&sha256(&pkg.body)));
+    assert!(pkg.headers["content-disposition"].to_str().unwrap().contains(".zip"));
+    assert_eq!(t.get(&format!("/pkg/{id}.1.0.0.pda"), "").await.status, StatusCode::NOT_FOUND);
+    let page = t.get(&format!("/apps/{id}.json"), "").await.body;
+    assert_eq!(a["page_sha256"].as_str().unwrap(), hex(&sha256(&page)));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&page).unwrap()["description"], "Counts **words**.");
+    assert_eq!(a["icon_sha256"].as_str().unwrap(), hex(&sha256(&t.get(&format!("/icons/{id}.png"), "").await.body)));
+
+    // the website: apps and plugins apart
+    let home = t.get("/", "").await.text();
+    assert!(home.contains("kind=plugin") && !home.contains("Word Count") && home.contains("Tally"));
+    let list = t.get("/?kind=plugin", "").await.text();
+    assert!(list.contains("Word Count") && !list.contains("Tally"));
+    let web = t.get(&format!("/app/{id}"), "").await.text();
+    assert!(web.contains("<strong>words</strong>") && web.contains("read the open project") && web.contains("Manage Plugins"));
+    assert!(!web.contains("starts its own programs"));
+
+    // a new version with helper programs is marked; nonsense is refused
+    let r = t.upload("/api/publish", auth, &[("changes", "Faster.")], Some(("x.zip", &plugin(id, "1.1.0", r#", "helpers""#)))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(t.get(&format!("/app/{id}"), "").await.text().contains("starts its own programs"));
+    assert!(t.upload("/api/publish", auth, &[], Some(("x.zip", &plugin(id, "1.2.0", r#", "root""#)))).await.text().contains("no permission"));
+
+    // the same after a restart, from the files
+    let before = t.index().await;
+    drop(t.st);
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("plugins");
+    let st = Store::with_key(&dir, "http://store.test/", Key::from_seed([42; 32])).unwrap();
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&st.source_file("index.json").unwrap()).unwrap(), before);
+}

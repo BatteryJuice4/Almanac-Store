@@ -2,7 +2,7 @@
 //!
 //! A data folder holds `store.db` (SQLite: accounts, sessions, API tokens, apps and
 //! their versions), `store.key` (the source's secret key) and `packages/` (every
-//! published `.pda`, named `<id>.<version>.pda`). The source (index.json, index.sig,
+//! published package, named `<id>.<version>.pda`, or `.zip` for a Studio plugin). The source (index.json, index.sig,
 //! key.pub, apps/, icons/) is rebuilt in memory after each change and served from there;
 //! packages are served from `packages/`.
 
@@ -12,11 +12,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use rusqlite::{params, Connection, OptionalExtension};
-use store_core::{build_source, package, split_notes, unhex, version_cmp, Key, Listing, OldVersion, CHANGES_MAX, PAGE_VERSIONS};
+use store_core::{build_source, package, plugin, split_notes, unhex, version_cmp, Key, Kind, Listing, OldVersion, Package, CHANGES_MAX, PAGE_VERSIONS};
 
 /// The longest summary (a catalog line) and description (the device reads an app's page
 /// into 16 KB).
 pub const SUMMARY_MAX: usize = 100;
+/// A plugin's summary is its plugin.json's "description"; no device reads it.
+pub const PLUGIN_SUMMARY_MAX: usize = 240;
 pub const DESCRIPTION_MAX: usize = 8000;
 
 pub struct Store {
@@ -26,6 +28,9 @@ pub struct Store {
     /// The site's public address, ending in '/' (devices add the store by it).
     pub url: String,
     source: RwLock<Arc<BTreeMap<String, Vec<u8>>>>,
+    /// The packages listed now, read and trimmed to their manifest and icon (a published
+    /// package never changes).
+    read: Mutex<HashMap<PathBuf, Arc<Package>>>,
     /// Failed sign-ins by email: (count, first failure's time).
     pub fails: Mutex<HashMap<String, (u32, u64)>>,
 }
@@ -53,7 +58,7 @@ pub struct AppInfo {
     pub id: String,
     pub owner: String,
     pub latest: Version,
-    pub package: package::Package,
+    pub package: Arc<Package>,
 }
 
 const SCHEMA: &str = "
@@ -99,6 +104,8 @@ const ADDED: &[(&str, &str)] = &[
     ("versions", "changes TEXT NOT NULL DEFAULT ''"),
     ("versions", "api INTEGER"),
     ("versions", "revision INTEGER"),
+    // 2026-12-11: "app" or "plugin" (for Almanac Studio); they share the ids
+    ("apps", "kind TEXT NOT NULL DEFAULT 'app'"),
 ];
 
 fn add_columns(db: &Connection) -> Result<(), String> {
@@ -171,6 +178,7 @@ impl Store {
             key,
             url,
             source: RwLock::new(Arc::new(BTreeMap::new())),
+            read: Mutex::new(HashMap::new()),
             fails: Mutex::new(HashMap::new()),
         });
         st.rebuild()?;
@@ -187,8 +195,22 @@ impl Store {
         self.source.read().unwrap().get(path).cloned()
     }
 
-    pub fn package_path(&self, id: &str, version: &str) -> PathBuf {
-        self.dir.join("packages").join(format!("{id}.{version}.pda"))
+    pub fn package_path(&self, kind: Kind, id: &str, version: &str) -> PathBuf {
+        self.dir.join("packages").join(format!("{id}.{version}.{}", kind.ext()))
+    }
+
+    /// A published package's manifest, icon and counts.
+    fn package(&self, kind: Kind, id: &str, version: &str) -> Result<Arc<Package>, String> {
+        let path = self.package_path(kind, id, version);
+        if let Some(p) = self.read.lock().unwrap().get(&path) {
+            return Ok(p.clone());
+        }
+        let data = fs::read(&path).map_err(|e| format!("{id} {version}: {e}"))?;
+        let mut p = package::read_any(&data).map_err(|e| format!("{id} {version}: {e}"))?;
+        p.trim();
+        let p = Arc::new(p);
+        self.read.lock().unwrap().insert(path, p.clone());
+        Ok(p)
     }
 
     /// Every version of an app, newest first.
@@ -218,38 +240,37 @@ impl Store {
         v
     }
 
-    /// The apps that are listed (not removed), with their owner's name, sorted by id.
-    pub fn listed(&self) -> Vec<(String, String)> {
+    /// What is listed (not removed), with its owner's name and kind, sorted by id.
+    pub fn listed(&self) -> Vec<(String, String, Kind)> {
         let db = self.db.lock().unwrap();
         let mut q = db
-            .prepare("SELECT apps.id, accounts.name FROM apps JOIN accounts ON accounts.id = apps.owner WHERE apps.removed = 0 AND accounts.disabled = 0 ORDER BY apps.id")
+            .prepare("SELECT apps.id, accounts.name, apps.kind FROM apps JOIN accounts ON accounts.id = apps.owner WHERE apps.removed = 0 AND accounts.disabled = 0 ORDER BY apps.id")
             .unwrap();
-        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().filter_map(Result::ok).collect()
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, Kind::of_name(&r.get::<_, String>(2)?)))).unwrap().filter_map(Result::ok).collect()
     }
 
     /// A listed app with its newest version's package read.
     pub fn app(&self, id: &str) -> Option<AppInfo> {
-        let owner = self.listed().into_iter().find(|(a, _)| a == id)?.1;
+        let (_, owner, kind) = self.listed().into_iter().find(|(a, ..)| a == id)?;
         let latest = self.versions(id).into_iter().next()?;
-        let data = fs::read(self.package_path(id, &latest.version)).ok()?;
-        let package = package::read(&data).ok()?;
+        let package = self.package(kind, id, &latest.version).ok()?;
         Some(AppInfo { id: id.to_string(), owner, latest, package })
     }
 
     /// Every listed app (for the website's lists).
     pub fn apps(&self) -> Vec<AppInfo> {
-        self.listed().into_iter().filter_map(|(id, _)| self.app(&id)).collect()
+        self.listed().into_iter().filter_map(|(id, ..)| self.app(&id)).collect()
     }
 
     /// Rebuilds and signs the source from the listed apps' newest versions.
     pub fn rebuild(&self) -> Result<(), String> {
         let mut listings = Vec::new();
         let mut updated = String::new();
-        for (id, _) in self.listed() {
+        for (id, _, kind) in self.listed() {
             let mut all = self.versions(&id).into_iter();
             let Some(v) = all.next() else { continue };
-            let file = fs::read(self.package_path(&id, &v.version)).map_err(|e| format!("{id} {}: {e}", v.version))?;
-            let package = package::read(&file).map_err(|e| format!("{id} {}: {e}", v.version))?;
+            let package = self.package(kind, &id, &v.version)?;
+            let sha256 = unhex(&v.sha256).and_then(|b| b.try_into().ok()).ok_or_else(|| format!("{id} {}: no SHA-256", v.version))?;
             if v.published > updated {
                 updated = v.published.clone();
             }
@@ -258,25 +279,24 @@ impl Store {
                 let Some(sha) = unhex(&o.sha256).and_then(|b| <[u8; 32]>::try_from(b).ok()) else { continue };
                 let (api, revision) = match o.api {
                     Some(a) => (a, o.revision),
-                    None => self.needs_of(&id, &o.version),
+                    None => self.needs_of(kind, &id, &o.version),
                 };
                 older.push(OldVersion { version: o.version, size: o.size as u64, sha256: sha, date: o.published, changes: o.changes, api, revision, file: None });
             }
-            listings.push(Listing { id, file, package, summary: v.summary, description: v.description, updated: v.published, changes: v.changes, older });
+            listings.push(Listing { id, size: v.size as u64, sha256, file: None, package, summary: v.summary, description: v.description, updated: v.published, changes: v.changes, older });
         }
         if updated.is_empty() {
             updated = store_core::today();
         }
-        let mut files = build_source(&self.name(), &updated, &listings, &self.key, None);
-        files.retain(|k, _| !k.starts_with("pkg/")); // served from packages/
+        let files = build_source(&self.name(), &updated, &listings, &self.key, None);
         *self.source.write().unwrap() = Arc::new(files);
         Ok(())
     }
 
     /// A version's pda.h needs from its package, saved for next time (versions published
     /// before the columns were added).
-    fn needs_of(&self, id: &str, version: &str) -> (i64, Option<i64>) {
-        let Some(p) = fs::read(self.package_path(id, version)).ok().and_then(|d| package::read(&d).ok()) else { return (1, None) };
+    fn needs_of(&self, kind: Kind, id: &str, version: &str) -> (i64, Option<i64>) {
+        let Ok(p) = self.package(kind, id, version) else { return (1, None) };
         let (api, rev) = (p.api(), p.manifest["revision"].as_i64());
         let _ = self.db.lock().unwrap().execute(
             "UPDATE versions SET api = ?3, revision = ?4 WHERE app = ?1 AND version = ?2",
@@ -288,21 +308,40 @@ impl Store {
     /// Publishes a package for an account: the id from `id` or the file's name
     /// (`tally.pda`, `tally.1.2.pda`), the summary and description from `notes` (its
     /// first paragraph, then the rest; the last version's when left out) and what's new
-    /// in this version from `changes` (may be empty). Returns the id and version.
+    /// in this version from `changes` (may be empty). A plugin for Almanac Studio says its id
+    /// itself, and without `notes` its summary and description are its own
+    /// (plugin::notes). Returns the id and version.
     pub fn publish(&self, account: i64, id: Option<&str>, file_name: &str, data: &[u8], notes: Option<&str>, changes: Option<&str>) -> Result<(String, String), String> {
+        let refused = |e: String| format!("the package was refused: {e}");
+        let pkg = package::read_any(data).map_err(refused)?;
+        let kind = pkg.kind;
+        if data.len() > package::MAX_BYTES as usize + 512 * 1024 && kind == Kind::App {
+            return Err(refused("bigger than its files can need".into()));
+        }
         let id = match id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(i) if kind == Kind::Plugin && i != plugin::id(&pkg) => {
+                return Err(format!("the plugin's own id is \"{}\", not \"{i}\"", plugin::id(&pkg)));
+            }
+            _ if kind == Kind::Plugin => plugin::id(&pkg),
             Some(i) if package::valid_id(i) => i.to_string(),
             Some(i) => return Err(format!("\"{i}\" is not an app id (1-24 of a-z, 0-9, - and _)")),
             None => package::id_of_file(file_name)
                 .ok_or("name the file after the app's id (tally.pda or tally.1.2.pda), or give the id")?,
         };
-        let pkg = package::read(data).map_err(|e| format!("the package was refused: {e}"))?;
         let version = pkg.version();
         if pkg.manifest["version"].as_str().is_none() || !valid_version(&version) {
-            return Err("manifest.json needs a \"version\" such as \"1.2\" (a digit first; digits, letters, '.', '-', '+')".into());
+            let manifest = if kind == Kind::App { "manifest.json" } else { "plugin.json" };
+            return Err(format!("{manifest} needs a \"version\" such as \"1.2\" (a digit first; digits, letters, '.', '-', '+')"));
         }
         let (mut summary, mut description) = match notes.map(str::trim).filter(|s| !s.is_empty()) {
             Some(n) => split_notes(n),
+            None if kind == Kind::Plugin => {
+                let n = plugin::notes(&pkg);
+                if n.0.is_empty() {
+                    return Err("plugin.json needs a \"description\": the store shows it".into());
+                }
+                n
+            }
             None => (String::new(), String::new()),
         };
         let previous = self.versions(&id);
@@ -314,11 +353,14 @@ impl Store {
                 return Err("the first version needs notes: a summary (the first paragraph), then a description".into());
             }
         }
-        if summary.chars().count() > SUMMARY_MAX {
-            return Err(format!("the summary is over {SUMMARY_MAX} characters"));
+        let most = if kind == Kind::App { SUMMARY_MAX } else { PLUGIN_SUMMARY_MAX };
+        if summary.chars().count() > most {
+            let what = if kind == Kind::App { "the summary" } else { "the summary (plugin.json's \"description\")" };
+            return Err(format!("{what} is over {most} characters"));
         }
         if description.len() > DESCRIPTION_MAX {
-            return Err(format!("the description is over {DESCRIPTION_MAX} bytes"));
+            let what = if kind == Kind::App { "the description" } else { "the description (README.md)" };
+            return Err(format!("{what} is over {DESCRIPTION_MAX} bytes"));
         }
         let changes = changes.unwrap_or("").trim().replace("\r\n", "\n");
         if changes.len() > CHANGES_MAX {
@@ -326,16 +368,20 @@ impl Store {
         }
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(|e| e.to_string())?;
-        let row: Option<(i64, i64)> = tx
-            .query_row("SELECT owner, removed FROM apps WHERE id = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))
+        let row: Option<(i64, i64, String)> = tx
+            .query_row("SELECT owner, removed, kind FROM apps WHERE id = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()
             .map_err(|e| e.to_string())?;
         match row {
-            Some((owner, _)) if owner != account => return Err(format!("the id \"{id}\" belongs to another author")),
-            Some((_, 2)) => return Err(format!("\"{id}\" was taken down by the store")),
+            Some((owner, ..)) if owner != account => return Err(format!("the id \"{id}\" belongs to another author")),
+            Some((_, _, k)) if k != kind.name() => {
+                let (is, new) = if k == "plugin" { ("a plugin's", "app") } else { ("an app's", "plugin") };
+                return Err(format!("the id \"{id}\" is {is} in this store: choose another for this {new}"));
+            }
+            Some((_, 2, _)) => return Err(format!("\"{id}\" was taken down by the store")),
             Some(_) => {}
             None => {
-                tx.execute("INSERT INTO apps (id, owner, created) VALUES (?1, ?2, ?3)", params![id, account, store_core::today()])
+                tx.execute("INSERT INTO apps (id, owner, created, kind) VALUES (?1, ?2, ?3, ?4)", params![id, account, store_core::today(), kind.name()])
                     .map_err(|e| e.to_string())?;
             }
         }
@@ -352,7 +398,7 @@ impl Store {
         )
         .map_err(|e| e.to_string())?;
         tx.execute("UPDATE apps SET removed = 0 WHERE id = ?1", [&id]).map_err(|e| e.to_string())?;
-        let path = self.package_path(&id, &version);
+        let path = self.package_path(kind, &id, &version);
         fs::write(&path, data).map_err(|e| format!("{}: {e}", path.display()))?;
         if let Err(e) = tx.commit() {
             let _ = fs::remove_file(&path);

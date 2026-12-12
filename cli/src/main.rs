@@ -4,7 +4,8 @@
 //!       a new source key: KEYFILE (the secret: keep it safe, never publish it) and
 //!       KEYFILE.pub (the public key, 64 hex digits, given to devices)
 //!   almanac-store build SRC_DIR OUT_DIR --key KEYFILE [--name NAME] [--date YYYY-MM-DD]
-//!       every .pda in SRC_DIR, checked as the device checks them: each app's newest
+//!       every .pda in SRC_DIR, checked as the device checks them, and every plugin for
+//!       Almanac Studio (<id>.<version>.zip, its folder zipped), checked as Studio does: each app's newest
 //!       version is listed, the ones before it (up to 19) offered on its page. Beside them:
 //!       <id>.md, the summary (first paragraph) and the description; <id>.changes.md, what's
 //!       new in the newest version, or <id>.<version>.changes.md for any version. OUT_DIR
@@ -18,7 +19,7 @@ use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
-use store_core::{build_source, date_of, fingerprint, hex, sha256, today, unhex, verify, version_cmp, Key, Listing, OldVersion, CHANGES_MAX, PAGE_VERSIONS};
+use store_core::{build_source, date_of, fingerprint, hex, package, plugin, sha256, today, unhex, verify, version_cmp, Key, Kind, Listing, OldVersion, CHANGES_MAX, PAGE_VERSIONS};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -88,9 +89,12 @@ fn build(src: &str, out: &str, args: &[String]) -> Result<(), String> {
     let mut refused = 0;
     for e in names {
         let fname = e.file_name().to_string_lossy().into_owned();
-        let Some(id) = store_core::package::id_of_file(&fname) else { continue };
+        let app_id = package::id_of_file(&fname);
+        if app_id.is_none() && !fname.ends_with(".zip") {
+            continue;
+        }
         let data = fs::read(e.path()).map_err(|e| e.to_string())?;
-        let package = match store_core::package::read(&data) {
+        let package = match if app_id.is_some() { package::read(&data) } else { plugin::read(&data) } {
             Ok(p) => p,
             Err(why) => {
                 eprintln!("almanac-store: {fname}: left out: {why}");
@@ -98,9 +102,13 @@ fn build(src: &str, out: &str, args: &[String]) -> Result<(), String> {
                 continue;
             }
         };
+        let id = app_id.unwrap_or_else(|| plugin::id(&package));
         let when = e.metadata().and_then(|m| m.modified()).map(date_of).unwrap_or_else(|_| date.clone());
-        let list = all.entry(id).or_default();
+        let list = all.entry(id.clone()).or_default();
         let v = package.version();
+        if list.iter().any(|(_, _, p, _)| p.kind != package.kind) {
+            return Err(format!("{id} is an app and a plugin: each needs its own id"));
+        }
         if list.iter().any(|(old, ..)| version_cmp(old, &v).is_eq()) {
             eprintln!("almanac-store: {fname}: version {v} is there twice; left out");
             continue;
@@ -125,7 +133,11 @@ fn build(src: &str, out: &str, args: &[String]) -> Result<(), String> {
         let mut it = list.into_iter();
         let (version, file, package, _) = it.next().unwrap();
         let notes = fs::read_to_string(Path::new(src).join(format!("{id}.md"))).unwrap_or_default();
-        let (summary, description) = store_core::split_notes(&notes);
+        let (summary, description) = if notes.trim().is_empty() && package.kind == Kind::Plugin {
+            plugin::notes(&package)
+        } else {
+            store_core::split_notes(&notes)
+        };
         let changes = changes_of(&id, &version, true)?;
         let mut older = Vec::new();
         for (v, f, p, when) in it {
@@ -140,7 +152,7 @@ fn build(src: &str, out: &str, args: &[String]) -> Result<(), String> {
                 version: v,
             });
         }
-        newest.insert(id.clone(), Listing { id, file, package, summary, description, updated: date.clone(), changes, older });
+        newest.insert(id.clone(), Listing { id, size: file.len() as u64, sha256: sha256(&file), file: Some(file), package: package.into(), summary, description, updated: date.clone(), changes, older });
     }
     let listings: Vec<Listing> = newest.into_values().collect();
     let files = build_source(name, &date, &listings, &key, None);
@@ -170,15 +182,16 @@ fn verify_cmd(dir: &str, args: &[String]) -> Result<(), String> {
     for a in v["apps"].as_array().ok_or("no apps")? {
         let id = a["id"].as_str().unwrap_or("");
         let ver = a["version"].as_str().unwrap_or("");
+        let kind = Kind::of_name(a["kind"].as_str().unwrap_or("app"));
         let checks = [
-            (format!("pkg/{id}.{ver}.pda"), a["sha256"].as_str()),
+            (format!("pkg/{id}.{ver}.{}", kind.ext()), a["sha256"].as_str()),
             (format!("apps/{id}.json"), a["page_sha256"].as_str()),
-            (format!("icons/{id}.pbm"), a["icon_sha256"].as_str()),
+            (format!("icons/{id}.{}", kind.icon_ext()), a["icon_sha256"].as_str()),
         ];
         let page: serde_json::Value = fs::read(d.join(format!("apps/{id}.json"))).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let mut checks = checks.to_vec();
         for v in page["versions"].as_array().into_iter().flatten().skip(1) {
-            checks.push((format!("pkg/{id}.{}.pda", v["version"].as_str().unwrap_or("")), v["sha256"].as_str()));
+            checks.push((format!("pkg/{id}.{}.{}", v["version"].as_str().unwrap_or(""), kind.ext()), v["sha256"].as_str()));
         }
         for (rel, want) in checks {
             let Some(want) = want else { continue };

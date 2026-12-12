@@ -3,6 +3,7 @@
 //! packages, all static files any web host can serve.
 
 pub mod package;
+pub mod plugin;
 
 use std::collections::BTreeMap;
 
@@ -10,13 +11,16 @@ use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-pub use package::Package;
+pub use package::{Kind, Package};
 
-/// An app put in a source: its package and what the store says about it.
+/// An app or a plugin put in a source: its package and what the store says about it.
 pub struct Listing {
     pub id: String,
-    pub file: Vec<u8>, // the .pda file's bytes
-    pub package: Package,
+    pub size: u64,
+    pub sha256: [u8; 32],
+    /// The package file, when the source's files are written out (as OldVersion's).
+    pub file: Option<Vec<u8>>,
+    pub package: std::sync::Arc<Package>,
     pub summary: String,
     pub description: String,
     pub updated: String, // YYYY-MM-DD
@@ -173,7 +177,8 @@ pub fn fingerprint(public: &[u8; 32]) -> String {
 }
 
 /// The source's files (path -> bytes): index.json, index.sig, key.pub, apps/<id>.json,
-/// icons/<id>.pbm, pkg/<id>.<version>.pda. Apps sorted by id.
+/// icons/<id>.pbm, pkg/<id>.<version>.pda; a plugin's icon is a .png and its package a
+/// .zip. Sorted by id.
 pub fn build_source(name: &str, updated: &str, listings: &[Listing], key: &Key, next_key: Option<[u8; 32]>) -> BTreeMap<String, Vec<u8>> {
     let mut files = BTreeMap::new();
     let mut apps = Vec::new();
@@ -184,8 +189,8 @@ pub fn build_source(name: &str, updated: &str, listings: &[Listing], key: &Key, 
         let m = &p.manifest;
         let version = p.version();
         let mut versions = vec![json!({
-            "version": version, "date": l.updated, "size": l.file.len(),
-            "sha256": hex(&sha256(&l.file)), "api": p.api(), "changes": l.changes,
+            "version": version, "date": l.updated, "size": l.size,
+            "sha256": hex(&l.sha256), "api": p.api(), "changes": l.changes,
         })];
         if let Some(r) = m["revision"].as_i64() {
             versions[0]["revision"] = json!(r);
@@ -200,15 +205,14 @@ pub fn build_source(name: &str, updated: &str, listings: &[Listing], key: &Key, 
             }
             versions.push(v);
             if let Some(f) = &o.file {
-                files.insert(format!("pkg/{}.{}.pda", l.id, o.version), f.clone());
+                files.insert(format!("pkg/{}.{}.{}", l.id, o.version, p.kind.ext()), f.clone());
             }
         }
         let mut page = json!({
             "id": l.id, "name": m["name"], "version": version, "author": m["author"],
             "summary": l.summary, "description": l.description, "changes": l.changes,
             "categories": p.strings("categories"), "languages": p.strings("languages"),
-            "needs": p.needs(), "files": p.files.len(),
-            "unpacked": p.files.values().map(|f| f.len()).sum::<usize>(),
+            "needs": p.needs(), "files": p.count, "unpacked": p.unpacked,
             "native": m["native"].is_string(), "versions": versions,
         });
         // a page too big for the device loses its oldest versions' changes first
@@ -219,11 +223,11 @@ pub fn build_source(name: &str, updated: &str, listings: &[Listing], key: &Key, 
         }
         let page = serde_json::to_vec_pretty(&page).unwrap();
         let mut entry = json!({
-            "id": l.id, "kind": "app", "name": m["name"], "version": version,
+            "id": l.id, "kind": p.kind.name(), "name": m["name"], "version": version,
             "api": p.api(), "author": m["author"].as_str().unwrap_or(""),
             "summary": l.summary, "categories": p.strings("categories"),
             "languages": p.strings("languages"), "needs": p.needs(),
-            "size": l.file.len(), "sha256": hex(&sha256(&l.file)),
+            "size": l.size, "sha256": hex(&l.sha256),
             "page_sha256": hex(&sha256(&page)), "price": 0, "updated": l.updated,
         });
         if m["names"].is_object() {
@@ -232,12 +236,17 @@ pub fn build_source(name: &str, updated: &str, listings: &[Listing], key: &Key, 
         if let Some(r) = m["revision"].as_i64() {
             entry["revision"] = json!(r);
         }
-        if let Some(icon) = p.files.get("icon.pbm") {
+        if p.kind == Kind::Plugin {
+            entry["for"] = json!("studio");
+        }
+        if let Some(icon) = p.files.get(p.kind.icon()) {
             entry["icon_sha256"] = json!(hex(&sha256(icon)));
-            files.insert(format!("icons/{}.pbm", l.id), icon.clone());
+            files.insert(format!("icons/{}.{}", l.id, p.kind.icon_ext()), icon.clone());
         }
         files.insert(format!("apps/{}.json", l.id), page);
-        files.insert(format!("pkg/{}.{}.pda", l.id, version), l.file.clone());
+        if let Some(f) = &l.file {
+            files.insert(format!("pkg/{}.{}.{}", l.id, version, p.kind.ext()), f.clone());
+        }
         apps.push(entry);
     }
     let index = json!({
@@ -285,7 +294,7 @@ mod tests {
             changes: "First.".into(), api: 1, revision: Some(5), file: Some(b"old".to_vec()),
         };
         let l = Listing {
-            id: "t".into(), file: zip.clone(), package: pkg, summary: "S".into(), description: "D".into(),
+            id: "t".into(), size: zip.len() as u64, sha256: sha256(&zip), file: Some(zip.clone()), package: pkg.into(), summary: "S".into(), description: "D".into(),
             updated: "2026-12-10".into(), changes: "Faster.".into(), older: vec![old],
         };
         let files = build_source("x", "2026-12-10", &[l], &Key::from_seed([1; 32]), None);

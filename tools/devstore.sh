@@ -1,7 +1,8 @@
 #!/bin/sh
 # devstore.sh — runs a store on this computer for testing (until the real one is online):
 # builds almanac-server, packs the OS's SDK examples (os/sdk/examples/*.pda) as .pda files
-# with short notes, then `almanac-server dev` publishes them and serves the store.
+# with short notes and Almanac Studio's example plugins
+# (../Almanac-Studio, if it is there), then `almanac-server dev` publishes them and serves the store.
 #
 #   tools/devstore.sh [DATA_DIR] [--listen ADDR:PORT]
 #
@@ -30,4 +31,19 @@ print(f"**{m.get('name', 'This app')}** is one of the examples in the OS reposit
 print("It was packed by tools/devstore.sh, for testing the store.")
 PY
 done
+# Almanac Studio's example plugins, when that repository is beside this one
+python3 - "$DATA/seed" ../Almanac-Studio/plugins/examples/*/ <<'PY'
+import json, os, sys, zipfile
+for d in sys.argv[2:]:
+    if not os.path.isfile(d + "plugin.json"):
+        continue
+    m = json.load(open(d + "plugin.json", encoding="utf-8"))
+    with zipfile.ZipFile(f"{sys.argv[1]}/{m['id']}.{m['version']}.zip", "w", zipfile.ZIP_DEFLATED) as z:
+        for top, dirs, files in os.walk(d):
+            rel = os.path.relpath(top, d)
+            dirs[:] = [x for x in dirs if x[0] != "." and x != "__pycache__" and not (rel == "." and x == "tests")]
+            for f in files:
+                if f[0] != ".":
+                    z.write(os.path.join(top, f), os.path.normpath(os.path.join(m["id"], rel, f)))
+PY
 exec target/debug/almanac-server dev "$DATA" --seed "$DATA/seed" "$@"

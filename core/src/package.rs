@@ -1,5 +1,6 @@
 //! One-file app packages (`.pda`, the OS's docs/store.md and os/pkgzip.h): reading the ZIP,
-//! the device's rules, and the manifest.
+//! the device's rules, and the manifest. Plugins for Almanac Studio (`.zip`, plugin.rs) are
+//! read by the same code, with their own limits.
 
 use std::collections::BTreeMap;
 
@@ -8,12 +9,69 @@ pub const MAX_FILES: usize = 256;
 pub const MAX_DEPTH: usize = 4;
 pub const ID_MAX: usize = 24;
 
-/// A package read into memory: its files (top folder taken off) and manifest.
+/// What a package is: an app for the device, or a plugin for Almanac Studio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    App,
+    Plugin,
+}
+
+impl Kind {
+    /// The catalog's "kind" (and the server's database's).
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::App => "app",
+            Kind::Plugin => "plugin",
+        }
+    }
+
+    pub fn of_name(n: &str) -> Kind {
+        if n == "plugin" { Kind::Plugin } else { Kind::App }
+    }
+
+    /// The package file's extension (a plugin is an ordinary ZIP of its folder).
+    pub fn ext(self) -> &'static str {
+        match self {
+            Kind::App => "pda",
+            Kind::Plugin => "zip",
+        }
+    }
+
+    /// Its icon: in the package, and the extension in the source's icons/.
+    pub fn icon(self) -> &'static str {
+        match self {
+            Kind::App => "icon.pbm",
+            Kind::Plugin => "icon.png",
+        }
+    }
+
+    pub fn icon_ext(self) -> &'static str {
+        &self.icon()[5..]
+    }
+}
+
+/// A package read into memory: its files (top folder taken off) and manifest
+/// (manifest.json, or a plugin's plugin.json).
 #[derive(Debug)]
 pub struct Package {
+    pub kind: Kind,
     pub files: BTreeMap<String, Vec<u8>>,
+    /// How many files it has and their size, also after `trim`.
+    pub count: usize,
+    pub unpacked: u64,
     pub manifest: serde_json::Value,
 }
+
+/// What a ZIP may hold.
+pub(crate) struct Limits {
+    pub bytes: u64,
+    pub files: usize,
+    pub depth: usize,
+    /// Any one shared top folder is taken off (a plugin's folder), not only "<x>.pda/".
+    pub any_top: bool,
+}
+
+const APP: Limits = Limits { bytes: MAX_BYTES, files: MAX_FILES, depth: MAX_DEPTH, any_top: false };
 
 /// The device's id rule (os/pkg.c): 1-24 of a-z, 0-9, '-', '_'.
 pub fn valid_id(id: &str) -> bool {
@@ -29,8 +87,13 @@ pub fn id_of_file(name: &str) -> Option<String> {
     valid_id(id).then(|| id.to_string())
 }
 
-fn name_ok(n: &str) -> bool {
-    n.matches('/').count() <= MAX_DEPTH
+/// An app's id or a plugin's (plugin.rs): what a source's file names may start with.
+pub fn valid_any_id(id: &str) -> bool {
+    valid_id(id) || crate::plugin::valid_id(id)
+}
+
+fn name_ok(n: &str, depth: usize) -> bool {
+    n.matches('/').count() <= depth
         && n.split('/').all(|p| !p.is_empty() && !p.starts_with('.'))
         && !n.chars().any(|c| (c as u32) < 32 || c == '\u{7f}' || c == '\\' || c == ':')
 }
@@ -43,8 +106,18 @@ fn u32_at(d: &[u8], i: usize) -> Option<u32> {
     Some(u32::from_le_bytes(d.get(i..i + 4)?.try_into().ok()?))
 }
 
-/// Reads a `.pda` file and checks it as the device would (os/pkgzip.c).
-pub fn read(data: &[u8]) -> Result<Package, String> {
+/// One file in the ZIP's directory.
+struct Entry {
+    name: String,
+    flags: u16,
+    method: u16,
+    packed: usize,
+    size: u64,
+    at: usize,
+}
+
+/// The ZIP's directory, and how much of every name is the shared top folder.
+fn directory(data: &[u8], any_top: bool) -> Result<(Vec<Entry>, usize), String> {
     // the end of central directory record, searched from the end
     let min = data.len().saturating_sub(22 + 65535);
     let end = (min..data.len().saturating_sub(21))
@@ -68,34 +141,55 @@ pub fn read(data: &[u8]) -> Result<Package, String> {
         let off = u32_at(data, at + 42).ok_or("damaged")? as usize;
         let name = String::from_utf8(data.get(at + 46..at + 46 + nlen).ok_or("damaged")?.to_vec())
             .map_err(|_| "a file name is not UTF-8")?;
-        entries.push((name, flags, method, csize, usize_, off));
+        entries.push(Entry { name, flags, method, packed: csize, size: usize_, at: off });
         at += 46 + nlen + elen + clen;
     }
     // one shared top folder "<x>.pda/" is taken off, as the device does
-    let top = entries.first().and_then(|e| e.0.find('/').map(|i| e.0[..=i].to_string()));
+    let top = entries.first().and_then(|e| e.name.find('/').map(|i| e.name[..=i].to_string()));
     let skip = match top {
-        Some(t) if t.ends_with(".pda/") && entries.iter().all(|e| e.0.starts_with(&t)) => t.len(),
+        Some(t) if (any_top || t.ends_with(".pda/")) && entries.iter().all(|e| e.name.starts_with(&t)) => t.len(),
         _ => 0,
     };
+    Ok((entries, skip))
+}
+
+/// What a package file is, from the names in it (no file is unpacked).
+pub fn kind_of(data: &[u8]) -> Result<Kind, String> {
+    let (entries, skip) = directory(data, true)?;
+    let has = |n: &str| entries.iter().any(|e| &e.name[skip..] == n);
+    Ok(if has("plugin.json") && !has("manifest.json") { Kind::Plugin } else { Kind::App })
+}
+
+/// Reads a package of either kind.
+pub fn read_any(data: &[u8]) -> Result<Package, String> {
+    match kind_of(data)? {
+        Kind::App => read(data),
+        Kind::Plugin => crate::plugin::read(data),
+    }
+}
+
+/// Unpacks a ZIP within the limits: its files, and their size.
+pub(crate) fn unzip(data: &[u8], lim: &Limits) -> Result<(BTreeMap<String, Vec<u8>>, u64), String> {
+    let (entries, skip) = directory(data, lim.any_top)?;
     let mut files = BTreeMap::new();
     let mut total = 0u64;
-    for (name, flags, method, csize, usize_, off) in entries {
+    for Entry { name, flags, method, packed: csize, size: usize_, at: off } in entries {
         let rel = &name[skip..];
         if rel.is_empty() || rel.ends_with('/') {
-            if !rel.is_empty() && !name_ok(rel.trim_end_matches('/')) {
-                return Err(format!("{rel}: a name the device refuses"));
+            if !rel.is_empty() && !name_ok(rel.trim_end_matches('/'), lim.depth) {
+                return Err(format!("{rel}: a name that is not allowed"));
             }
             continue;
         }
-        if !name_ok(rel) {
-            return Err(format!("{rel}: a name the device refuses"));
+        if !name_ok(rel, lim.depth) {
+            return Err(format!("{rel}: a name that is not allowed"));
         }
         if flags & 1 != 0 || (method != 0 && method != 8) {
-            return Err(format!("{rel}: encrypted, or packed in a way the device can't unpack"));
+            return Err(format!("{rel}: encrypted, or packed in a way that can't be unpacked"));
         }
         total += usize_;
-        if files.len() >= MAX_FILES || total > MAX_BYTES {
-            return Err(format!("over the limits: {MAX_FILES} files, {MAX_BYTES} bytes unpacked"));
+        if files.len() >= lim.files || total > lim.bytes {
+            return Err(format!("over the limits: {} files, {} bytes unpacked", lim.files, lim.bytes));
         }
         if data.get(off..off + 4) != Some(&[0x50, 0x4b, 3, 4]) {
             return Err(format!("{rel}: damaged"));
@@ -103,7 +197,7 @@ pub fn read(data: &[u8]) -> Result<Package, String> {
         let start = off + 30 + u16_at(data, off + 26).ok_or("damaged")? as usize + u16_at(data, off + 28).ok_or("damaged")? as usize;
         let body = data.get(start..start + csize).ok_or_else(|| format!("{rel}: damaged"))?;
         let bytes = if method == 8 {
-            miniz_oxide::inflate::decompress_to_vec_with_limit(body, MAX_BYTES as usize)
+            miniz_oxide::inflate::decompress_to_vec_with_limit(body, usize_ as usize)
                 .map_err(|_| format!("{rel}: damaged"))?
         } else {
             body.to_vec()
@@ -111,8 +205,16 @@ pub fn read(data: &[u8]) -> Result<Package, String> {
         if bytes.len() as u64 != usize_ {
             return Err(format!("{rel}: damaged"));
         }
-        files.insert(rel.to_string(), bytes);
+        if files.insert(rel.to_string(), bytes).is_some() {
+            return Err(format!("{rel}: there twice"));
+        }
     }
+    Ok((files, total))
+}
+
+/// Reads a `.pda` file and checks it as the device would (os/pkgzip.c).
+pub fn read(data: &[u8]) -> Result<Package, String> {
+    let (files, unpacked) = unzip(data, &APP)?;
     let m = files.get("manifest.json").ok_or("no manifest.json")?;
     let manifest: serde_json::Value =
         serde_json::from_slice(m).map_err(|e| format!("manifest.json: {e}"))?;
@@ -127,7 +229,7 @@ pub fn read(data: &[u8]) -> Result<Package, String> {
     if !files.contains_key(main) {
         return Err(format!("no {main}"));
     }
-    Ok(Package { files, manifest })
+    Ok(Package { kind: Kind::App, count: files.len(), unpacked, files, manifest })
 }
 
 impl Package {
@@ -136,15 +238,29 @@ impl Package {
     }
 
     pub fn api(&self) -> i64 {
-        self.manifest["api"].as_i64().unwrap_or(1)
+        self.manifest[if self.kind == Kind::App { "api" } else { "studio_api" }].as_i64().unwrap_or(1)
     }
 
-    /// What it asks for: "net", "records", "tracks" (manifest keys set to true).
-    pub fn needs(&self) -> Vec<&'static str> {
+    /// What it asks for: "net", "records", "tracks" (manifest keys set to true), or a
+    /// plugin's permissions.
+    pub fn needs(&self) -> Vec<String> {
+        if self.kind == Kind::Plugin {
+            let mut v = self.strings("permissions");
+            v.sort();
+            v.dedup();
+            return v;
+        }
         ["net", "records", "tracks"]
             .into_iter()
             .filter(|k| self.manifest[*k].as_bool() == Some(true))
+            .map(str::to_string)
             .collect()
+    }
+
+    /// Lets go of every file but the icon and the manifest (what lists and pages need).
+    pub fn trim(&mut self) {
+        let icon = self.kind.icon();
+        self.files.retain(|n, _| n == icon);
     }
 
     pub fn strings(&self, key: &str) -> Vec<String> {
@@ -210,7 +326,7 @@ pub(crate) mod tests {
 
     #[test]
     fn names() {
-        assert!(name_ok("a/b/c.txt") && !name_ok("../x") && !name_ok("a/.x") && !name_ok("a\\b"));
-        assert!(!name_ok("a/b/c/d/e/f"));
+        assert!(name_ok("a/b/c.txt", 4) && !name_ok("../x", 4) && !name_ok("a/.x", 4) && !name_ok("a\\b", 4));
+        assert!(!name_ok("a/b/c/d/e/f", 4));
     }
 }

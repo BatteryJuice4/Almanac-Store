@@ -7,7 +7,8 @@ repository's `docs/store.md` (here as the submodule `os/`).
 A **source** is static files any web host can serve (or a GitHub repository's
 `almanac/` folder): `index.json` signed by `index.sig` (Ed25519), each app's page
 (`apps/<id>.json`), icon (`icons/<id>.pbm`) and one-file package
-(`pkg/<id>.<version>.pda`). A device checks the index with the source's public key and
+(`pkg/<id>.<version>.pda`). It can also carry **plugins for Almanac Studio**
+(`pkg/<id>.<version>.zip`, `icons/<id>.png`), which devices skip. A device checks the index with the source's public key and
 every file against the SHA-256 in the index.
 
 ## Making a source
@@ -25,7 +26,9 @@ the OS's `tools/mkpda.py`). Each app's newest version is listed; up to 19 earlie
 A file `<id>.md` beside the packages gives the app's summary (the first paragraph) and
 description (the rest); `<id>.changes.md` what's new in the newest version, and
 `<id>.<version>.changes.md` in any version (Markdown, up to 2,000 bytes).
-Packages the device would refuse are left out, with the reason.
+Packages the device would refuse are left out, with the reason. A plugin for Almanac Studio
+is a `.zip` of its folder, with any name: its id, version, summary and description are its own
+(`plugin.json`, `README.md`) unless there is an `<id>.md`.
 
 **Keep the `.key` file secret** (it is written readable by you only, and `.gitignore`
 leaves `*.key` out). Whoever has it can publish apps that devices trust from your source.
@@ -39,7 +42,8 @@ tools/devstore.sh                         # or: tools/devstore.sh DATA_DIR --lis
 ```
 
 It builds `almanac-server`, packs the OS's Lua SDK examples (`os/sdk/examples/`) into
-`.pda` files with short notes, and runs `almanac-server dev`, which:
+`.pda` files with short notes (and Almanac Studio's example plugins, when `../Almanac-Studio`
+is there), and runs `almanac-server dev`, which:
 
 - makes the store in `dev-store/` (left out of git) the first time, with its own key;
 - makes a test account (`dev@almanac.test`) and an API token, kept in
@@ -87,6 +91,8 @@ server that adds HTTPS (Caddy, nginx) when it is online. It serves:
 curl -H "Authorization: Bearer alm_..." -F package=@tally.pda -F notes=@tally.md -F changes=@tally.changes.md \
      https://store.example/api/publish
 ```
+
+A plugin goes the same way (`-F package=@wordcount.zip`, no notes needed).
 
 Publishing rules: the package passes the device's checks (`store-core`), its manifest has
 a `"version"` higher than the last one published, the first account to publish an id owns

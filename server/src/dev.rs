@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use store_core::{fingerprint, hex, package, version_cmp};
+use store_core::{fingerprint, hex, package, plugin, version_cmp};
 use store_server::{auth::random_hex, Store};
 
 use crate::option;
@@ -53,19 +53,23 @@ fn account(st: &Store, dir: &Path) -> Result<(String, String), String> {
     Ok((password, token))
 }
 
-/// Publishes each app's newest .pda in `seed` that is newer than the store's, with
+/// Publishes each app's newest .pda (and each plugin's .zip) in `seed` that is newer than the store's, with
 /// <id>.md (notes) and <id>.changes.md (what's new) beside it.
 fn seed(st: &Store, account: i64, seed: &Path) -> Result<(), String> {
     let mut newest: std::collections::BTreeMap<String, (String, PathBuf)> = Default::default();
     let entries = fs::read_dir(seed).map_err(|e| format!("{}: {e}", seed.display()))?;
     for e in entries.filter_map(Result::ok) {
         let name = e.file_name().to_string_lossy().into_owned();
-        let Some(id) = package::id_of_file(&name) else { continue };
+        let app_id = package::id_of_file(&name);
+        if app_id.is_none() && !name.ends_with(".zip") {
+            continue;
+        }
         let Ok(data) = fs::read(e.path()) else { continue };
-        let Ok(p) = package::read(&data) else {
-            eprintln!("  {name}: not a package the device takes; left out");
+        let Ok(p) = (if app_id.is_some() { package::read(&data) } else { plugin::read(&data) }) else {
+            eprintln!("  {name}: not a package the device or Studio takes; left out");
             continue;
         };
+        let id = app_id.unwrap_or_else(|| plugin::id(&p));
         let v = p.version();
         if newest.get(&id).is_none_or(|(old, _)| version_cmp(&v, old).is_gt()) {
             newest.insert(id, (v, e.path()));
@@ -132,6 +136,7 @@ Website:    {url}  (sign in as {EMAIL}, password {password})\n\
 Simulator:  pda-sim --script {script}  (joins Wi-Fi, adds this store, opens Store)\n\
 {pad}or in Store > Sources > Add..., type {url}\n\
 Studio:     Project > Publish to Store..., store {url}, token {token}\n\
+{pad}Plugins > Manage Plugins... > Browse > Stores..., {url}\n\
 Desktop:    File > App Store... > Sources... > Add..., {url}\n\
 API:        curl -H 'Authorization: Bearer {token}' -F package=@APP.pda -F notes=@APP.md {url}api/publish\n\
 {lan}\n\
