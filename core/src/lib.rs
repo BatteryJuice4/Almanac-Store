@@ -215,6 +215,11 @@ pub fn build_source(name: &str, updated: &str, listings: &[Listing], key: &Key, 
             "needs": p.needs(), "files": p.count, "unpacked": p.unpacked,
             "native": m["native"].is_string(), "versions": versions,
         });
+        let uses: serde_json::Map<String, Value> =
+            p.uses().into_iter().map(|(k, need)| (k, json!(if need { "needed" } else { "optional" }))).collect();
+        if !uses.is_empty() {
+            page["uses"] = json!(uses);
+        }
         // a page too big for the device loses its oldest versions' changes first
         let mut n = page["versions"].as_array().unwrap().len();
         while n > 1 && serde_json::to_vec_pretty(&page).unwrap().len() > PAGE_BUDGET {
@@ -230,6 +235,9 @@ pub fn build_source(name: &str, updated: &str, listings: &[Listing], key: &Key, 
             "size": l.size, "sha256": hex(&l.sha256),
             "page_sha256": hex(&sha256(&page)), "price": 0, "updated": l.updated,
         });
+        if !uses.is_empty() {
+            entry["uses"] = json!(uses);
+        }
         if m["names"].is_object() {
             entry["names"] = m["names"].clone();
         }
@@ -287,7 +295,7 @@ mod tests {
 
     #[test]
     fn page_lists_versions() {
-        let zip = package::tests::zip(&[("manifest.json", br#"{"name":"T","version":"1.1","api":1}"#.as_slice()), ("main.lua", b"x")]);
+        let zip = package::tests::zip(&[("manifest.json", br#"{"name":"T","version":"1.1","api":1,"uses":{"location":"needed","nfc":"optional","x":1,"BAD":"needed"}}"#.as_slice()), ("main.lua", b"x")]);
         let pkg = package::read(&zip).unwrap();
         let old = OldVersion {
             version: "1.0".into(), size: 3, sha256: sha256(b"old"), date: "2026-12-01".into(),
@@ -308,5 +316,9 @@ mod tests {
         assert_eq!(v[1]["revision"], 5);
         assert_eq!(v[1]["changes"], "First.");
         assert_eq!(files["pkg/t.1.0.pda"], b"old");
+        let index: serde_json::Value = serde_json::from_slice(&files["index.json"]).unwrap();
+        for u in [&page["uses"], &index["apps"][0]["uses"]] {
+            assert_eq!(*u, json!({"location": "needed", "nfc": "optional"}));
+        }
     }
 }

@@ -57,7 +57,7 @@ fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 fn app(name: &str, version: &str) -> Vec<u8> {
-    let manifest = format!(r#"{{"name": "{name}", "version": "{version}", "author": "Test Author", "categories": ["Games"], "net": true}}"#);
+    let manifest = format!(r#"{{"name": "{name}", "version": "{version}", "author": "Test Author", "categories": ["Games"], "net": true, "uses": {{"location": "needed"}}}}"#);
     zip(&[("manifest.json", manifest.as_bytes()), ("main.lua", b"-- test\n"), ("icon.pbm", b"P1\n4 2\n1001\n0110\n")])
 }
 
@@ -221,6 +221,8 @@ async fn publishing() {
     let a = &idx["apps"][0];
     assert_eq!((a["id"].as_str(), a["version"].as_str(), a["summary"].as_str()), (Some("tally"), Some("1.0"), Some("Counts things.")));
     assert_eq!(a["needs"][0], "net");
+    assert_eq!(a["uses"]["location"], "needed");
+    assert!(t.get("/app/tally", "").await.text().contains("<th>Needs parts</th><td>GPS (built into"));
     let pkg = t.get("/pkg/tally.1.0.pda", "").await.body;
     assert_eq!(a["sha256"].as_str().unwrap(), hex(&sha256(&pkg)));
     assert_eq!(a["page_sha256"].as_str().unwrap(), hex(&sha256(&t.get("/apps/tally.json", "").await.body)));

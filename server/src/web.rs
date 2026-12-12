@@ -302,6 +302,12 @@ async fn app_page(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>
         "Asks to use",
         if needs.is_empty() { if plug { "Nothing beyond its own commands and settings" } else { "Nothing beyond its own files" }.into() } else { needs.iter().map(|n| needs_text(p.kind, n)).collect::<Vec<_>>().join(", ") },
     ));
+    for (label, need) in [("Needs parts", true), ("Can use", false)] {
+        let v: Vec<_> = p.uses().iter().filter(|u| u.1 == need).map(|u| package::part_title(&u.0).to_string()).collect();
+        if !v.is_empty() {
+            facts.push((label, esc(&format!("{}{}", v.join(", "), if need { " (built into the device, or from a module)" } else { "" }))));
+        }
+    }
     let mut system = if plug { format!("Almanac Studio with plugin version {}", p.api()) } else { format!("pda.h {}", p.api()) };
     if let Some(r) = m["revision"].as_i64() {
         system.push_str(&format!(", revision {r} or later"));

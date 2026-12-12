@@ -257,6 +257,25 @@ impl Package {
             .collect()
     }
 
+    /// The device's parts it needs (true) or only makes use of (false): the manifest's
+    /// "uses", for the catalog and the website. What isn't a "needed" or "optional" is left out.
+    pub fn uses(&self) -> Vec<(String, bool)> {
+        if self.kind == Kind::Plugin {
+            return Vec::new();
+        }
+        let Some(o) = self.manifest["uses"].as_object() else { return Vec::new() };
+        let ok = |k: &str| (1..=15).contains(&k.len()) && k.bytes().all(|c| c.is_ascii_lowercase());
+        o.iter()
+            .filter(|(k, _)| ok(k))
+            .filter_map(|(k, v)| match v.as_str()? {
+                "needed" => Some((k.clone(), true)),
+                "optional" => Some((k.clone(), false)),
+                _ => None,
+            })
+            .take(32)
+            .collect()
+    }
+
     /// Lets go of every file but the icon and the manifest (what lists and pages need).
     pub fn trim(&mut self) {
         let icon = self.kind.icon();
@@ -268,6 +287,34 @@ impl Package {
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
             .unwrap_or_default()
+    }
+}
+
+/// A part's name for people (the OS's os/part.c); one this version doesn't know as it is.
+pub fn part_title(name: &str) -> &str {
+    match name {
+        "wifi" => "Wi-Fi",
+        "bluetooth" => "Bluetooth",
+        "nfc" => "NFC",
+        "remote" => "Infrared remote",
+        "irbeam" => "Infrared beaming",
+        "location" => "GPS",
+        "camera" => "Camera",
+        "microphone" => "Microphone",
+        "speaker" => "Speaker",
+        "mesh" => "Mesh radio",
+        "cellular" => "Cellular",
+        "climate" => "Air sensors",
+        "thermal" => "Thermal camera",
+        "fingerprint" => "Fingerprint reader",
+        "keyboard" => "Keyboard",
+        "serial" => "Serial port",
+        "color" => "Color screen",
+        "touch" => "Touchscreen",
+        "light" => "Screen light",
+        "card" => "Memory card",
+        "modules" => "Module connector",
+        n => n,
     }
 }
 
