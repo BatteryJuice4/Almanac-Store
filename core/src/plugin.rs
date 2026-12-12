@@ -16,10 +16,12 @@ const LIMITS: Limits = Limits { bytes: MAX_BYTES, files: MAX_FILES, depth: MAX_D
 
 /// What a plugin may ask for, in the words a person reads (Studio's pluginPermissionText).
 pub const PERMISSIONS: &[(&str, &str)] = &[
+    ("ai", "be an AI in the AI panel, which gets what is written there and the project's files and screens it asks for"),
     ("build", "take part in building and running apps"),
     ("device", "use the simulated device"),
     ("helpers", "start its own programs, which can do anything the person using it can"),
     ("net", "use the web"),
+    ("net.local", "talk to other programs on the computer"),
     ("problems", "add to the Problems list"),
     ("project.read", "read the open project's files"),
     ("project.write", "change the open project's files"),
