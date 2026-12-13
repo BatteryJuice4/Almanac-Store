@@ -212,6 +212,20 @@ pub(crate) fn unzip(data: &[u8], lim: &Limits) -> Result<(BTreeMap<String, Vec<u
     Ok((files, total))
 }
 
+/// The kinds of processor native code can be for, and what comes before the ".bin" in the name
+/// of each one's file (os/native_bin.c: native_bin_file). `app.bin` is Arm's.
+pub const MACHINES: [(&str, &str); 2] = [("arm", ""), ("riscv32", ".riscv32")];
+
+/// The processors a native app's package has code for.
+fn machines<V>(native: &str, files: &std::collections::BTreeMap<String, V>) -> Vec<&'static str> {
+    let Some(stem) = native.strip_suffix(".bin") else { return Vec::new() };
+    MACHINES
+        .iter()
+        .filter(|(_, part)| files.contains_key(&format!("{stem}{part}.bin")))
+        .map(|(name, _)| *name)
+        .collect()
+}
+
 /// Reads a `.pda` file and checks it as the device would (os/pkgzip.c).
 pub fn read(data: &[u8]) -> Result<Package, String> {
     let (files, unpacked) = unzip(data, &APP)?;
@@ -226,13 +240,21 @@ pub fn read(data: &[u8]) -> Result<Package, String> {
     }
     let native = manifest["native"].as_str();
     let main = native.unwrap_or("main.lua");
-    if !files.contains_key(main) {
+    if !files.contains_key(main) && (native.is_none() || machines(main, &files).is_empty()) {
         return Err(format!("no {main}"));
     }
     Ok(Package { kind: Kind::App, count: files.len(), unpacked, files, manifest })
 }
 
 impl Package {
+    /// The processors it has code for; None for what runs on any (Lua apps, plugins).
+    pub fn machines(&self) -> Option<Vec<&'static str>> {
+        (self.kind == Kind::App)
+            .then(|| self.manifest["native"].as_str())
+            .flatten()
+            .map(|n| machines(n, &self.files))
+    }
+
     pub fn version(&self) -> String {
         self.manifest["version"].as_str().unwrap_or("0").to_string()
     }

@@ -220,6 +220,9 @@ pub fn build_source(name: &str, updated: &str, listings: &[Listing], key: &Key, 
         if !uses.is_empty() {
             page["uses"] = json!(uses);
         }
+        if let Some(m) = p.machines() {
+            page["machines"] = json!(m);
+        }
         // a page too big for the device loses its oldest versions' changes first
         let mut n = page["versions"].as_array().unwrap().len();
         while n > 1 && serde_json::to_vec_pretty(&page).unwrap().len() > PAGE_BUDGET {
@@ -237,6 +240,9 @@ pub fn build_source(name: &str, updated: &str, listings: &[Listing], key: &Key, 
         });
         if !uses.is_empty() {
             entry["uses"] = json!(uses);
+        }
+        if let Some(m) = p.machines() {
+            entry["machines"] = json!(m);
         }
         if m["names"].is_object() {
             entry["names"] = m["names"].clone();
@@ -320,5 +326,17 @@ mod tests {
         for u in [&page["uses"], &index["apps"][0]["uses"]] {
             assert_eq!(*u, json!({"location": "needed", "nfc": "optional"}));
         }
+        assert!(page["machines"].is_null()); // Lua runs anywhere
+    }
+
+    #[test]
+    fn machines_come_from_the_files() {
+        let manifest = br#"{"name":"N","version":"1.0","api":1,"native":"app.bin"}"#.as_slice();
+        let read = |files: &[(&str, &[u8])]| package::read(&package::tests::zip(files));
+        let both = read(&[("manifest.json", manifest), ("app.bin", b"a"), ("app.riscv32.bin", b"r")]).unwrap();
+        assert_eq!(both.machines(), Some(vec!["arm", "riscv32"]));
+        let one = read(&[("manifest.json", manifest), ("app.riscv32.bin", b"r")]).unwrap();
+        assert_eq!(one.machines(), Some(vec!["riscv32"]));
+        assert!(read(&[("manifest.json", manifest), ("app.vax.bin", b"v")]).is_err());
     }
 }

@@ -297,6 +297,10 @@ async fn app_page(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>
         ("Size", size_text(a.latest.size)),
         ("Kind", if plug { "Plugin for Almanac Studio".into() } else if m["native"].is_string() { "Native app".into() } else { "Lua app".into() }),
     ];
+    if let Some(m) = p.machines() {
+        let v: Vec<_> = m.iter().map(|m| if *m == "arm" { "Arm" } else { "RISC-V" }).collect();
+        facts.push(("Runs on", format!("Devices with {} processors", v.join(" or "))));
+    }
     let needs = p.needs();
     facts.push((
         "Asks to use",
