@@ -263,7 +263,7 @@ impl Package {
         self.manifest[if self.kind == Kind::App { "api" } else { "studio_api" }].as_i64().unwrap_or(1)
     }
 
-    /// What it asks for: "net", "records", "tracks" (manifest keys set to true), or a
+    /// What it asks for: "net", "records", "tracks", "mic" (manifest keys set to true), or a
     /// plugin's permissions.
     pub fn needs(&self) -> Vec<String> {
         if self.kind == Kind::Plugin {
@@ -272,7 +272,7 @@ impl Package {
             v.dedup();
             return v;
         }
-        ["net", "records", "tracks"]
+        ["net", "records", "tracks", "mic"]
             .into_iter()
             .filter(|k| self.manifest[*k].as_bool() == Some(true))
             .map(str::to_string)

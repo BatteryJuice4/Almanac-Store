@@ -184,6 +184,7 @@ fn needs_text(kind: Kind, n: &str) -> &'static str {
         "net" => "the network",
         "records" => "your Date Book, To Do and Address records",
         "tracks" => "your GPS tracks",
+        "mic" => "the microphone",
         _ => "something new",
     }
 }
